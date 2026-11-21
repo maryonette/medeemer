@@ -81,7 +81,9 @@ def alert(text):
     hook = env("ALERT_WEBHOOK", required=False)
     if hook:
         try:
-            requests.post(hook, json={"content": text[:1900]}, timeout=15)
+            r = requests.post(hook, json={"content": text[:1900]}, timeout=15)
+            if r.status_code >= 300:
+                print(f"Alert failed: HTTP {r.status_code} {r.text[:200]}")
         except requests.RequestException as e:
             print(f"Alert failed: {e}")
 
@@ -167,17 +169,22 @@ def redeem(s, action_id, code):
         return "error", f"HTTP {r.status_code}, content-type {r.headers.get('content-type')}"
 
     r.encoding = "utf-8"
-    for line in r.text.splitlines():
-        if line.startswith("1:"):
-            try:
-                result = json.loads(line[2:])
-            except json.JSONDecodeError:
-                return "error", line[:300]
-            if result.get("ok"):
-                return "success", json.dumps(result, ensure_ascii=False)
-            msg = result.get("message", "")
-            return MESSAGES.get(msg, "unknown"), msg
-    return "error", r.text[:300]
+    raw = r.text
+    for line in raw.splitlines():
+        if not line.startswith("1:"):
+            continue
+        try:
+            result = json.loads(line[2:])
+        except json.JSONDecodeError:
+            return "unknown", raw[:800]
+        if not isinstance(result, dict):
+            return "unknown", raw[:800]
+        if result.get("ok") is True:
+            return "success", raw[:800]
+        msg = str(result.get("message", ""))
+        status = MESSAGES.get(msg)
+        return (status, msg) if status else ("unknown", raw[:800])
+    return "unknown", raw[:800]
 
 
 # ---------------------------------------------------------------- Main
@@ -245,7 +252,7 @@ def main():
 
         state["pending"].remove(item)
         state["tried"].append(code)
-        results.append(f"`{code}`: {status}" + (f" ({detail})" if status == "success" else ""))
+        results.append(f"`{code}`: {status}" + (f"\n```{detail}```" if status == "success" else ""))
 
     save_state(state)
     left = len(state["pending"])
@@ -253,4 +260,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:
+        import traceback
+        tb = traceback.format_exc()
+        print(tb)
+        alert(f"Redeemer crashed:\n```{tb[-1500:]}```")
+        sys.exit(1)
