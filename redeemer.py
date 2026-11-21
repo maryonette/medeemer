@@ -13,14 +13,23 @@ Environment variables (set as GitHub Actions secrets or in a .env):
                       (DevTools -> Network -> any request -> Request Headers -> cookie)
   ALERT_WEBHOOK       Optional. Discord webhook URL in your own server for results.
 
-State is kept in state.json (last seen message ID + codes already tried).
+State is kept in state.json (last seen message ID, codes waiting, codes tried).
+
+Anti-spam behavior:
+  - First run only records the newest post. Old codes are never tried.
+  - Posts older than MAX_AGE_HOURS are ignored (e.g. after the bot was down).
+  - At most MAX_PER_RUN codes per run; the rest wait for the next run.
+  - Random 8-20 s gap between attempts.
+  - Any reply it doesn't recognize stops the run (could be a rate-limit message).
 """
 
 import json
 import os
+import random
 import re
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
@@ -32,6 +41,10 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 )
+
+MAX_PER_RUN = int(os.environ.get("MAX_PER_RUN", "3"))
+MAX_AGE_HOURS = float(os.environ.get("MAX_AGE_HOURS", "48"))
+GAP_SECONDS = (8, 20)
 
 # Known server replies (message field of the action result)
 MESSAGES = {
@@ -55,7 +68,7 @@ def env(name, required=True):
 def load_state():
     if STATE_FILE.exists():
         return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    return {"last_message_id": None, "tried": []}
+    return {"last_message_id": None, "tried": [], "pending": []}
 
 
 def save_state(state):
@@ -83,7 +96,7 @@ def fetch_new_messages(state):
     if state["last_message_id"]:
         params["after"] = state["last_message_id"]
     else:
-        params["limit"] = 20
+        params["limit"] = 1  # first run: just find the newest post
 
     r = requests.get(url, headers=headers, params=params, timeout=20)
     if r.status_code == 429:
@@ -169,49 +182,74 @@ def redeem(s, action_id, code):
 
 # ---------------------------------------------------------------- Main
 
+def age_hours(iso_ts):
+    posted = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+    return (datetime.now(timezone.utc) - posted).total_seconds() / 3600
+
+
 def main():
     state = load_state()
+    state.setdefault("pending", [])
+    first_run = state["last_message_id"] is None
+
+    # 1. Read new posts and queue their codes
     messages = fetch_new_messages(state)
-    if not messages:
-        print("No new messages.")
+    if messages:
+        state["last_message_id"] = messages[-1]["id"]
+    if first_run:
+        save_state(state)
+        alert("TailsTopia redeemer started. Watching for new codes from now on (old posts skipped).")
         return
 
-    previous_last_id = state["last_message_id"]
-    codes = []
+    queued = {p["code"] for p in state["pending"]}
     for m in messages:
+        if age_hours(m["timestamp"]) > MAX_AGE_HOURS:
+            continue
         for c in extract_codes(m.get("content", "")):
-            if c not in state["tried"] and c not in codes:
-                codes.append(c)
-    state["last_message_id"] = messages[-1]["id"]
+            if c not in state["tried"] and c not in queued:
+                state["pending"].append({"code": c, "posted": m["timestamp"]})
+                queued.add(c)
 
-    if not codes:
-        print("New messages, but no new codes.")
+    # Drop queued codes that have gotten too old
+    state["pending"] = [p for p in state["pending"] if age_hours(p["posted"]) <= MAX_AGE_HOURS]
+    if not state["pending"]:
+        print("No new codes.")
         save_state(state)
         return
 
+    # 2. Redeem a few, slowly
     s = make_site_session()
     action_id = find_action_id(s)
     if not action_id:
-        alert("Could not find the redeemCode action ID. Site changed or login expired.")
-        state["last_message_id"] = previous_last_id  # re-read these messages next run
         save_state(state)
+        alert("Could not find the redeemCode action ID. Site changed or login expired.")
         sys.exit(1)
 
     results = []
-    for code in codes:
+    batch = state["pending"][:MAX_PER_RUN]
+    for n, item in enumerate(batch):
+        if n:
+            time.sleep(random.uniform(*GAP_SECONDS))
+        code = item["code"]
         status, detail = redeem(s, action_id, code)
         print(f"{code}: {status} {detail}")
-        if status == "error":
-            alert(f"Redeem request failed for `{code}`: {detail}\nSession cookie may have expired.")
-            state["last_message_id"] = previous_last_id  # re-read these messages next run
-            save_state(state)  # codes already done stay in "tried", the rest get retried
+
+        if status in ("error", "unknown"):
+            # Leave this code queued and stop - don't keep hitting the site
+            save_state(state)
+            if results:
+                alert("TailsTopia redeem results:\n" + "\n".join(results))
+            hint = "Session cookie may have expired." if status == "error" else "Unrecognized reply, maybe a rate limit."
+            alert(f"Stopped at `{code}`: {detail}\n{hint}")
             sys.exit(1)
+
+        state["pending"].remove(item)
         state["tried"].append(code)
-        results.append(f"`{code}`: {status}" + (f" ({detail})" if status in ("success", "unknown") else ""))
-        time.sleep(2)
+        results.append(f"`{code}`: {status}" + (f" ({detail})" if status == "success" else ""))
 
     save_state(state)
-    alert("TailsTopia redeem results:\n" + "\n".join(results))
+    left = len(state["pending"])
+    alert("TailsTopia redeem results:\n" + "\n".join(results) + (f"\n({left} more queued for next run)" if left else ""))
 
 
 if __name__ == "__main__":
