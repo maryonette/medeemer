@@ -180,7 +180,19 @@ def redeem(s, action_id, code):
         if not isinstance(result, dict):
             return "unknown", raw[:800]
         if result.get("ok") is True:
-            return "success", raw[:800]
+            # Known shape: {"ok":true,"acacia":null,"jil":null,"item":true,"delivery":{"status":"DELIVERED"}}
+            parts = []
+            if result.get("item"):
+                parts.append("item")
+            if result.get("acacia"):
+                parts.append(f"+{result['acacia']} Acacia")
+            if result.get("jil"):
+                parts.append(f"+{result['jil']} Jil")
+            delivery = (result.get("delivery") or {}).get("status", "?")
+            summary = ", ".join(parts) or "reward"
+            if delivery != "DELIVERED":
+                return "success", f"{summary} - delivery {delivery}! Check the site, may need 'resend'. Raw: {raw[:500]}"
+            return "success", f"{summary}, delivered to mailbox"
         msg = str(result.get("message", ""))
         status = MESSAGES.get(msg)
         return (status, msg) if status else ("unknown", raw[:800])
@@ -252,7 +264,7 @@ def main():
 
         state["pending"].remove(item)
         state["tried"].append(code)
-        results.append(f"`{code}`: {status}" + (f"\n```{detail}```" if status == "success" else ""))
+        results.append(f"`{code}`: {status}" + (f" - {detail}" if status == "success" else ""))
 
     save_state(state)
     left = len(state["pending"])
