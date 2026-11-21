@@ -1,0 +1,45 @@
+name: Redeem TailsTopia codes
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # every 10 minutes (GitHub may run it a few minutes late)
+  workflow_dispatch:          # lets you run it by hand from the Actions tab
+
+concurrency:
+  group: redeem
+  cancel-in-progress: false
+
+jobs:
+  redeem:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r requirements.txt
+
+      # Restore state.json (last message seen + codes tried) from the previous run
+      - uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: redeem-state-${{ github.run_id }}
+          restore-keys: redeem-state-
+
+      - name: Run redeemer
+        env:
+          DISCORD_AUTH: ${{ secrets.DISCORD_AUTH }}
+          DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
+          SITE_COOKIE: ${{ secrets.SITE_COOKIE }}
+          ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
+        run: python redeemer.py
+
+      # Save state even if the run failed, so progress isn't lost
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: state.json
+          key: redeem-state-${{ github.run_id }}
