@@ -2,7 +2,7 @@ name: Redeem TailsTopia codes
 
 on:
   schedule:
-    - cron: "*/10 * * * *"   # every 10 minutes (GitHub may run it a few minutes late)
+    - cron: "3,13,23,33,43,53 * * * *"   # every 10 min, avoiding busy minutes
   workflow_dispatch:          # lets you run it by hand from the Actions tab
 
 concurrency:
