@@ -53,7 +53,9 @@ START_EARLY = timedelta(minutes=5)    # start checking a bit before the posted t
 END_LATE = timedelta(minutes=30)      # keep checking a bit after the posted end
 MAX_GUESSES_PER_STREAM = 2            # unlabeled codes alerted per stream, at most
 GUESS_CHECKS = int(os.environ.get("GUESS_CHECKS", "3"))  # checks in a row an unlabeled word must appear
-CONFIRM_CHECKS = 3                    # extra checks after a code is found, to see if reads agree
+QUICK_MIN_CONF = 0.70                 # reader confidence needed to quick-confirm in the same run
+QUICK_READS = 2                       # fresh frames grabbed to quick-confirm
+QUICK_GAP = 20                        # seconds between those frames
 
 # Words that show up in all caps on overlays/game UI and are never codes
 STOPWORDS = {
@@ -260,13 +262,20 @@ def get_image(s):
     return None, "offline"
 
 
-def grab_youtube_frame(video_id):
-    """One real frame from a live YouTube stream via yt-dlp + ffmpeg. Returns (bytes, error).
+def grab_frame(s):
+    """One fresh frame from the live stream (Twitch or YouTube). Returns (bytes, error)."""
+    if s["platform"] == "twitch":
+        return grab_youtube_frame(None, url=f"https://www.twitch.tv/{s['id']}")
+    return grab_youtube_frame(s["id"])
+
+
+def grab_youtube_frame(video_id, url=None):
+    """One real frame from a live stream via yt-dlp + ffmpeg. Returns (bytes, error).
     If YT_COOKIES is set (cookies.txt content from a throwaway Google account),
     it's passed to yt-dlp to get past YouTube's "confirm you're not a bot" check."""
     try:
         cmd = ["yt-dlp", "-g", "-f", "best[height<=720]/best/bestvideo[height<=720]/bestvideo", "--no-warnings"]
-        cookies = os.environ.get("YT_COOKIES", "").strip()
+        cookies = os.environ.get("YT_COOKIES", "").strip() if url is None else ""
         cookie_file = None
         if cookies:
             cookie_file = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False)
@@ -274,7 +283,7 @@ def grab_youtube_frame(video_id):
             cookie_file.close()
             cmd += ["--cookies", cookie_file.name]
         try:
-            r = subprocess.run(cmd + [f"https://www.youtube.com/watch?v={video_id}"],
+            r = subprocess.run(cmd + [url or f"https://www.youtube.com/watch?v={video_id}"],
                                capture_output=True, text=True, timeout=90)
         finally:
             if cookie_file:
@@ -466,13 +475,15 @@ def ocr(image_bytes):
     # 1. RapidOCR: the words
     words = rapid_words(image_bytes)
     raw["rapid"] = [f"{t} ({c:.2f})" for t, _, c in words]
-    tokens, heights = set(), {}
-    for text, height, _ in words:
+    tokens, heights, conf = set(), {}, {}
+    for text, height, c in words:
         for tok in TOKEN_RE.findall(text):
             if tok in STOPWORDS or tok.isdigit() or UI_STAT_RE.match(tok):
                 continue
             tokens.add(tok)
             heights[tok] = max(heights.get(tok, 0), height)
+            conf[tok] = max(conf.get(tok, 0), c)
+    raw["conf"] = conf
 
     # 2. Tesseract (Thai + English): the labels
     tess_labeled = []
@@ -526,6 +537,36 @@ def record_found(code, s, kind):
                   "schedule_posted_by": s["posted_by"],
                   "window_start": s["start"].isoformat(), "window_end": s["end"].isoformat()})
     save_json(FOUND_FILE, found[-500:])
+
+
+def read_matches(code, labeled, tokens):
+    """True if a read contains this code (allowing one wrong character)."""
+    return any(t == code or (len(t) == len(code) and edit_distance(t, code) <= 1)
+               for t in list(labeled) + list(tokens))
+
+
+def quick_confirm(s, code):
+    """Grab a few fresh frames ~QUICK_GAP s apart and re-read them.
+    Returns (confirmed, notes). Confirmed = at least one fresh frame agrees
+    and none shows a different labeled code."""
+    notes, agree, fresh = [], 0, 0
+    for i in range(QUICK_READS):
+        time.sleep(QUICK_GAP)
+        frame, err = grab_frame(s)
+        if not frame:
+            notes.append(f"frame {i + 1}: {err}")
+            continue
+        fresh += 1
+        lab, tok, _ = ocr(frame)
+        if read_matches(code, lab, tok):
+            agree += 1
+            notes.append(f"frame {i + 1}: same")
+        elif lab:
+            notes.append(f"frame {i + 1}: DIFFERENT {lab[0]}")
+            return False, notes
+        else:
+            notes.append(f"frame {i + 1}: not seen")
+    return (fresh > 0 and agree >= 1), notes
 
 
 def check_stream(s, st):
@@ -643,34 +684,34 @@ def check_stream(s, st):
     print(f"{s['key']}: pin={pin_codes} image={rec['image_labeled']} tokens={sorted(tokens)}")
 
     decision = "nothing"
-    found = st.get("found_code")
-    if found:
-        # Already found: this is a confirmation check to see if the read is consistent
-        n = st["confirm_done"] = st.get("confirm_done", 0) + 1
-        read = labeled[0] if labeled else None
-        if read == found:
-            result = "same"
-        elif read:
-            result = f"DIFFERENT: {read}"
-        elif found in tokens:
-            result = "same (label not read)"
-        else:
-            result = "not seen"
-        st.setdefault("confirm_results", []).append(result)
-        decision = f"confirm {n}/{CONFIRM_CHECKS} of {found}: {result}"
-        if read and read != found:
-            alert(f"{tag}: confirmation read `{read}` but first read was `{found}`. Check which is right.\n{s['url']}")
-        if n >= CONFIRM_CHECKS:
-            st["done"] = True  # one code per streamer
-            summary = ", ".join(st["confirm_results"])
-            monitor(f"**{tag}** finished. Code `{found}`, confirmation checks: {summary}\n{stream_info(s)}")
-    elif labeled:
+    conf = raw.get("conf", {})
+    if labeled:
         code = labeled[0]
-        st["found_code"] = code
-        record_found(code, s, "labeled")
-        src = "pinned message" if code in pin_codes else "screen"
-        decision = f"labeled code {code} (from {src})"
-        alert(f"Code found on {tag} ({src}): `{code}`\n{stream_info(s)}\n{s['url']}")
+        c = conf.get(code, 0.5)
+        prev = st.get("candidate")
+        if prev and read_matches(prev, [code], []):
+            # Read the same in two scans in a row: confirmed
+            st["done"] = True
+            record_found(code, s, "screen (2 scans)")
+            decision = f"code {code} confirmed by 2 scans"
+            alert(f"Code found on {tag} (screen, confirmed by 2 scans): `{code}`\n{stream_info(s)}\n{s['url']}")
+        elif c >= QUICK_MIN_CONF:
+            # Looks solid: re-check with fresh frames right now instead of waiting
+            ok, notes = quick_confirm(s, code)
+            rec["quick_confirm"] = notes
+            if ok:
+                st["done"] = True
+                record_found(code, s, "screen (quick confirm)")
+                decision = f"code {code} confirmed by quick re-reads ({'; '.join(notes)})"
+                alert(f"Code found on {tag} (screen, confirmed within a minute): `{code}`\n"
+                      f"{stream_info(s)}\n{s['url']}")
+            else:
+                st["candidate"] = code
+                decision = f"candidate {code}, quick confirm failed ({'; '.join(notes)}); waiting for next scan"
+        else:
+            # Low confidence: assume it isn't out yet / misread; look again next scan
+            st["candidate"] = code
+            decision = f"low confidence {code} ({c:.2f}); waiting for next scan"
     else:
         # No label: only trust a word seen in GUESS_CHECKS checks in a row
         if not same_image:
