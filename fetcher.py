@@ -281,7 +281,9 @@ def grab_youtube_frame(video_id):
                 os.unlink(cookie_file.name)
         url = r.stdout.strip().splitlines()[0] if r.stdout.strip() else ""
         if not url:
-            return None, (r.stderr.strip().splitlines() or ["yt-dlp gave no URL"])[-1][:200]
+            n = len([l for l in cookies.splitlines() if l.strip() and not l.startswith("#")])
+            tag = f"[cookies: {n} lines]" if cookies else "[no cookies]"
+            return None, f"{tag} " + (r.stderr.strip().splitlines() or ["yt-dlp gave no URL"])[-1][:160]
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "frame.jpg")
             f = subprocess.run(
