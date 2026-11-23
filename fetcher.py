@@ -391,6 +391,20 @@ def check_stream(s, st):
             rec["pin_error"] = repr(e)
             print(f"{s['key']}: pin check failed {e!r}")
 
+    # A code in the pin is typed by the streamer: treat it as confirmed right away.
+    # No screen reading, no confirmation checks; the stream is done.
+    if pin_codes and not st.get("found_code"):
+        code = pin_codes[0]
+        st["found_code"], st["done"] = code, True
+        record_found(code, s, "pin (confirmed)")
+        rec["decision"] = f"pin code {code} (confirmed, stream done)"
+        log_check(rec, img)
+        alert(f"Code found on {tag} (pinned message, confirmed): `{code}`\n{stream_info(s)}\n{s['url']}")
+        monitor(f"**{tag}** {datetime.now(BKK):%H:%M}\n{stream_info(s)}\n"
+                f"Pinned: {' / '.join(rec.get('pins', []))}\n"
+                f"Decision: {rec['decision']}", img, rec.get("image_file", "preview.jpg"))
+        return
+
     digest = hashlib.md5(img).hexdigest()
     rec["hash"] = digest
     same_image = st.get("last_hash") == digest
