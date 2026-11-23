@@ -51,6 +51,7 @@ USER_AGENT = (
 START_EARLY = timedelta(minutes=5)    # start checking a bit before the posted time
 END_LATE = timedelta(minutes=30)      # keep checking a bit after the posted end
 MAX_GUESSES_PER_STREAM = 2            # unlabeled codes alerted per stream, at most
+CONFIRM_CHECKS = 3                    # extra checks after a code is found, to see if reads agree
 
 # Words that show up in all caps on overlays/game UI and are never codes
 STOPWORDS = {
@@ -60,12 +61,14 @@ STOPWORDS = {
     "ONLINE", "OFFLINE", "PLAYER", "PARTY", "BOSS", "STAGE", "ROUND", "READY", "START",
 }
 
-# "<label> : CODE" where label is Thai "code", English "code", or "tailstopia"
+# "<label> : CODE". Label = Thai "code" (OCR often misreads it, e.g. "เคด"),
+# English "code", or "tailstopia". Any short Thai word before a colon counts too.
 LABEL_RE = re.compile(
-    r"(?:โค้ด|โค๊ด|โคด|ค้ด|code|c0de|tails\s*topia|ta[il1]{2}st[o0]p[il1]a)\s*[:：;.\-=]*\s*([A-Z0-9]{4,20})",
+    r"(?:[\u0E00-\u0E7F]{1,6}\s*[:：;.]|(?:code|c0de|tails\s*topia|ta[il1]{2}st[o0]p[il1]a)\s*[:：;.\-=]*)"
+    r"\s*([A-Z0-9]{4,20})(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
-TOKEN_RE = re.compile(r"\b[A-Z0-9]{5,16}\b")
+TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z0-9]{5,16}(?![A-Za-z0-9])")
 
 
 # ---------------------------------------------------------------- helpers
@@ -285,12 +288,15 @@ def ocr(image_bytes):
             raw[name] = text
             for m in LABEL_RE.finditer(text):
                 code = m.group(1)
-                if code.isupper() or code.isdigit():
-                    if code not in labeled and code.upper() not in STOPWORDS:
-                        labeled.append(code)
+                # codes are all caps; need at least one letter (skips "HP : 4400")
+                if code.isupper() and code not in labeled and code not in STOPWORDS:
+                    labeled.append(code)
             for tok in TOKEN_RE.findall(text):
                 if tok not in STOPWORDS and not tok.isdigit():
                     tokens.add(tok)
+    # drop partial reads that are inside a longer read ("NXD343" inside "JWNXD343")
+    tokens = {t for t in tokens if not any(t != o and t in o for o in tokens)}
+    labeled = [c for c in labeled if not any(c != o and c in o for o in labeled)]
     return labeled, tokens, raw
 
 
@@ -335,9 +341,30 @@ def check_stream(s, st):
     print(f"{s['key']}: labeled={labeled} tokens={sorted(tokens)}")
 
     decision = "nothing"
-    if labeled:
+    found = st.get("found_code")
+    if found:
+        # Already found: this is a confirmation check to see if the read is consistent
+        n = st["confirm_done"] = st.get("confirm_done", 0) + 1
+        read = labeled[0] if labeled else None
+        if read == found:
+            result = "same"
+        elif read:
+            result = f"DIFFERENT: {read}"
+        elif found in tokens:
+            result = "same (label not read)"
+        else:
+            result = "not seen"
+        st.setdefault("confirm_results", []).append(result)
+        decision = f"confirm {n}/{CONFIRM_CHECKS} of {found}: {result}"
+        if read and read != found:
+            alert(f"{tag}: confirmation read `{read}` but first read was `{found}`. Check which is right.\n{s['url']}")
+        if n >= CONFIRM_CHECKS:
+            st["done"] = True  # one code per streamer
+            summary = ", ".join(st["confirm_results"])
+            monitor(f"**{tag}** finished. Code `{found}`, confirmation checks: {summary}")
+    elif labeled:
         code = labeled[0]
-        st["done"] = True  # one code per streamer
+        st["found_code"] = code
         record_found(code, s, "labeled")
         decision = f"labeled code {code}"
         alert(f"Code found on {tag}: `{code}`\n{s['url']}")
