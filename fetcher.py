@@ -12,6 +12,12 @@ Environment variables:
   DISCORD_AUTH                 Same as the redeemer (reads Discord)
   DISCORD_SCHEDULE_CHANNEL_ID  Channel where stream links + times are posted
   ALERT_WEBHOOK                Discord webhook for alerts (optional)
+  MONITOR_WEBHOOK              Discord webhook for the monitor channel (optional).
+                               Every check posts the preview image + what was read.
+
+Logs: every check saves the image and the raw text from each color filter to
+fetch_logs/ (image files + log.jsonl). The workflow uploads that folder as a
+run artifact so it can be reviewed later to improve recognition.
 
 Usage:
   python fetcher.py --plan     Only prints active=true/false (for the workflow)
@@ -36,6 +42,7 @@ BKK = timezone(timedelta(hours=7))
 DISCORD_API = "https://discord.com/api/v10"
 STATE_FILE = Path(os.environ.get("FETCH_STATE_FILE", "fetch_state.json"))
 FOUND_FILE = Path(os.environ.get("FOUND_FILE", "found_codes.json"))
+LOG_DIR = Path(os.environ.get("FETCH_LOG_DIR", "fetch_logs"))
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
@@ -90,6 +97,35 @@ def alert(text):
                 print(f"Alert failed: HTTP {r.status_code}")
         except requests.RequestException as e:
             print(f"Alert failed: {e}")
+
+
+def monitor(text, image_bytes=None, filename="preview.jpg"):
+    """Post to the monitor channel, with the preview image attached if given."""
+    hook = env("MONITOR_WEBHOOK", required=False)
+    if not hook:
+        return
+    try:
+        payload = {"content": text[:1900]}
+        if image_bytes:
+            r = requests.post(hook, data={"payload_json": json.dumps(payload)},
+                              files={"files[0]": (filename, image_bytes, "image/jpeg")}, timeout=30)
+        else:
+            r = requests.post(hook, json=payload, timeout=15)
+        if r.status_code >= 300:
+            print(f"Monitor post failed: HTTP {r.status_code}")
+    except requests.RequestException as e:
+        print(f"Monitor post failed: {e}")
+
+
+def log_check(record, image_bytes=None):
+    """Append one check to fetch_logs/log.jsonl and save its image next to it."""
+    LOG_DIR.mkdir(exist_ok=True)
+    if image_bytes:
+        name = f"{record['platform']}_{record['id']}_{datetime.now(BKK):%Y%m%d_%H%M%S}.jpg"
+        (LOG_DIR / name).write_bytes(image_bytes)
+        record["image_file"] = name
+    with open(LOG_DIR / "log.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 # ---------------------------------------------------------------- schedule
@@ -233,11 +269,11 @@ def masks(img):
 
 
 def ocr(image_bytes):
-    """Return (labeled codes, other all-caps tokens)."""
+    """Return (labeled codes, other all-caps tokens, raw text per filter)."""
     from PIL import Image
 
     img = Image.open(io.BytesIO(image_bytes))
-    labeled, tokens = [], set()
+    labeled, tokens, raw = [], set(), {}
     with tempfile.TemporaryDirectory() as tmp:
         for name, im in masks(img):
             path = os.path.join(tmp, f"{name}.png")
@@ -246,6 +282,7 @@ def ocr(image_bytes):
                 ["tesseract", path, "-", "--psm", "11", "-l", "tha+eng"],
                 capture_output=True, text=True, timeout=60,
             ).stdout
+            raw[name] = text
             for m in LABEL_RE.finditer(text):
                 code = m.group(1)
                 if code.isupper() or code.isdigit():
@@ -254,7 +291,7 @@ def ocr(image_bytes):
             for tok in TOKEN_RE.findall(text):
                 if tok not in STOPWORDS and not tok.isdigit():
                     tokens.add(tok)
-    return labeled, tokens
+    return labeled, tokens, raw
 
 
 # ---------------------------------------------------------------- main
@@ -267,14 +304,23 @@ def record_found(code, s, kind):
 
 
 def check_stream(s, st):
+    rec = {"time": datetime.now(BKK).isoformat(timespec="seconds"), "key": s["key"],
+           "platform": s["platform"], "id": s["id"], "url": s["url"]}
+    tag = f"{s['platform']} {s['id']}"
+
     img, status = get_image(s)
+    rec["status"] = status
     if status != "ok":
         print(f"{s['key']}: offline / not started")
+        log_check(rec)
         return
 
     digest = hashlib.md5(img).hexdigest()
+    rec["hash"] = digest
     if st.get("last_hash") == digest:
         st["same_count"] = st.get("same_count", 0) + 1
+        rec["status"] = f"unchanged x{st['same_count']}"
+        log_check(rec)
         if st["same_count"] >= 3 and not st.get("stale_alerted"):
             st["stale_alerted"] = True
             alert(f"Fetcher: preview image for {s['url']} hasn't changed in 3 checks "
@@ -282,28 +328,40 @@ def check_stream(s, st):
         return
     st["last_hash"], st["same_count"] = digest, 0
 
-    labeled, tokens = ocr(img)
+    t0 = time.time()
+    labeled, tokens, raw = ocr(img)
+    rec.update({"labeled": labeled, "tokens": sorted(tokens), "raw": raw,
+                "ocr_seconds": round(time.time() - t0, 1)})
     print(f"{s['key']}: labeled={labeled} tokens={sorted(tokens)}")
 
+    decision = "nothing"
     if labeled:
         code = labeled[0]
         st["done"] = True  # one code per streamer
         record_found(code, s, "labeled")
-        alert(f"Code found on {s['platform']} {s['id']}: `{code}`\n{s['url']}")
-        return
+        decision = f"labeled code {code}"
+        alert(f"Code found on {tag}: `{code}`\n{s['url']}")
+    else:
+        # No label: only trust a token seen in two checks in a row
+        prev = set(st.get("prev_tokens", []))
+        st["prev_tokens"] = sorted(tokens)
+        alerted = st.setdefault("guesses", [])
+        for tok in sorted(tokens & prev, key=len, reverse=True):
+            if len(alerted) >= MAX_GUESSES_PER_STREAM:
+                break
+            if tok not in alerted:
+                alerted.append(tok)
+                record_found(tok, s, "guess")
+                decision = f"guess {tok}"
+                alert(f"Possible code on {tag} (no label, seen twice): `{tok}`\n{s['url']}")
 
-    # No label: only trust a token seen in two checks in a row
-    prev = set(st.get("prev_tokens", []))
-    st["prev_tokens"] = sorted(tokens)
-    alerted = st.setdefault("guesses", [])
-    for tok in sorted(tokens & prev, key=len, reverse=True):
-        if len(alerted) >= MAX_GUESSES_PER_STREAM:
-            break
-        if tok not in alerted:
-            alerted.append(tok)
-            record_found(tok, s, "guess")
-            alert(f"Possible code on {s['platform']} {s['id']} (no label, seen twice): "
-                  f"`{tok}`\n{s['url']}")
+    rec["decision"] = decision
+    log_check(rec, img)
+    tok_list = ", ".join(sorted(tokens)[:15]) or "-"
+    monitor(f"**{tag}** {datetime.now(BKK):%H:%M}\n"
+            f"Labeled: {', '.join(labeled) or '-'}\n"
+            f"Other caps text: {tok_list}\n"
+            f"Decision: {decision}", img, rec.get("image_file", "preview.jpg"))
 
 
 def main():
