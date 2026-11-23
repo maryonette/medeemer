@@ -52,6 +52,7 @@ USER_AGENT = (
 START_EARLY = timedelta(minutes=5)    # start checking a bit before the posted time
 END_LATE = timedelta(minutes=30)      # keep checking a bit after the posted end
 MAX_GUESSES_PER_STREAM = 2            # unlabeled codes alerted per stream, at most
+GUESS_CHECKS = int(os.environ.get("GUESS_CHECKS", "3"))  # checks in a row an unlabeled word must appear
 CONFIRM_CHECKS = 3                    # extra checks after a code is found, to see if reads agree
 
 # Words that show up in all caps on overlays/game UI and are never codes
@@ -446,22 +447,28 @@ def check_stream(s, st):
         decision = f"labeled code {code} (from {src})"
         alert(f"Code found on {tag} ({src}): `{code}`\n{stream_info(s)}\n{s['url']}")
     else:
-        # No label: only trust a token seen in two checks in a row
-        prev = set(st.get("prev_tokens", []))
-        st["prev_tokens"] = sorted(tokens)
+        # No label: only trust a word seen in GUESS_CHECKS checks in a row
+        if not same_image:
+            prev = st.get("token_streak", {})
+            st["token_streak"] = {t: prev.get(t, 0) + 1 for t in tokens}
+        streak = st.get("token_streak", {})
         alerted = st.setdefault("guesses", [])
-        for tok in sorted(tokens & prev, key=len, reverse=True):
+        ready = [t for t, n in streak.items() if n >= GUESS_CHECKS and t not in alerted]
+        for tok in sorted(ready, key=lambda t: (-streak[t], -len(t))):
             if len(alerted) >= MAX_GUESSES_PER_STREAM:
                 break
-            if tok not in alerted:
-                alerted.append(tok)
-                record_found(tok, s, "guess")
-                decision = f"guess {tok}"
-                alert(f"Possible code on {tag} (no label, seen twice): `{tok}`\n{stream_info(s)}\n{s['url']}")
+            alerted.append(tok)
+            record_found(tok, s, "guess")
+            decision = f"guess {tok}"
+            alert(f"Possible code on {tag} (no label, seen {streak[tok]} checks in a row): "
+                  f"`{tok}`\n{stream_info(s)}\n{s['url']}")
 
     rec["decision"] = decision
+    rec["token_streak"] = st.get("token_streak", {})
     log_check(rec, img)
-    tok_list = ", ".join(sorted(tokens)[:15]) or "-"
+    streak = st.get("token_streak", {})
+    tok_list = ", ".join(f"{t} ({streak.get(t, 0)}/{GUESS_CHECKS})"
+                         for t in sorted(tokens, key=lambda t: -streak.get(t, 0))[:15]) or "-"
     monitor(f"**{tag}** {datetime.now(BKK):%H:%M}\n"
             f"{stream_info(s)}\n"
             f"Pinned: {' / '.join(rec.get('pins', [])) or '-'}\n"
