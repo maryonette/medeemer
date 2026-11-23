@@ -6,7 +6,8 @@ stream's time window is active, grabs the platform's live preview image and
 reads codes from it with Tesseract. Found codes are sent to the alert webhook
 and appended to found_codes.json. It does NOT redeem anything.
 
-Platforms: Twitch (live preview image), YouTube (live thumbnail). TikTok skipped.
+Platforms: Twitch (live preview image + pinned chat message),
+YouTube (live thumbnail). TikTok skipped.
 
 Environment variables:
   DISCORD_AUTH                 Same as the redeemer (reads Discord)
@@ -247,6 +248,47 @@ def get_image(s):
     return None, "offline"
 
 
+# ---------------------------------------------------------------- Twitch pins
+
+TWITCH_GQL = "https://gql.twitch.tv/gql"
+TWITCH_WEB_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"  # Twitch website's public client ID
+PIN_QUERY = """{ user(login:"%s"){ channel{ pinnedChatMessages(first:5){ edges{ node{
+  id startsAt endsAt pinnedMessage{ content{ text } sender{ login } } } } } } } }"""
+
+
+def get_twitch_pins(login):
+    """Return list of pinned chat message texts (unofficial Twitch website API)."""
+    r = requests.post(
+        TWITCH_GQL,
+        headers={"Client-ID": TWITCH_WEB_CLIENT_ID, "User-Agent": USER_AGENT,
+                 "Content-Type": "text/plain"},
+        data=json.dumps({"query": PIN_QUERY % login}),
+        timeout=20,
+    )
+    r.raise_for_status()
+    j = r.json()
+    if j.get("errors"):
+        raise RuntimeError(f"Twitch pin query error: {j['errors'][:1]}")
+    edges = ((((j.get("data") or {}).get("user") or {}).get("channel") or {})
+             .get("pinnedChatMessages") or {}).get("edges") or []
+    pins = []
+    for e in edges:
+        pm = (e.get("node") or {}).get("pinnedMessage") or {}
+        text = (pm.get("content") or {}).get("text")
+        if text:
+            pins.append(text)
+    return pins
+
+
+def codes_from_text(text):
+    """Codes from typed text (pins). Labeled first; otherwise any all-caps word with a letter."""
+    labeled = [m.group(1) for m in LABEL_RE.finditer(text)
+               if m.group(1).isupper() and m.group(1) not in STOPWORDS]
+    others = [t for t in TOKEN_RE.findall(text)
+              if t not in STOPWORDS and not t.isdigit() and t not in labeled]
+    return labeled + others
+
+
 # ---------------------------------------------------------------- OCR
 
 def masks(img):
@@ -335,9 +377,23 @@ def check_stream(s, st):
         log_check(rec)
         return
 
+    # Twitch pinned chat message (typed text, more reliable than reading the image)
+    pin_codes = []
+    if s["platform"] == "twitch":
+        try:
+            pins = get_twitch_pins(s["id"])
+            rec["pins"] = pins
+            for p in pins:
+                pin_codes += [c for c in codes_from_text(p) if c not in pin_codes]
+            rec["pin_codes"] = pin_codes
+        except Exception as e:
+            rec["pin_error"] = repr(e)
+            print(f"{s['key']}: pin check failed {e!r}")
+
     digest = hashlib.md5(img).hexdigest()
     rec["hash"] = digest
-    if st.get("last_hash") == digest:
+    same_image = st.get("last_hash") == digest
+    if same_image and not pin_codes:
         st["same_count"] = st.get("same_count", 0) + 1
         rec["status"] = f"unchanged x{st['same_count']}"
         log_check(rec)
@@ -346,13 +402,19 @@ def check_stream(s, st):
             alert(f"Fetcher: preview image for {s['url']} hasn't changed in 3 checks "
                   f"(custom thumbnail or stuck). Check the stream yourself.")
         return
-    st["last_hash"], st["same_count"] = digest, 0
+    if not same_image:
+        st["last_hash"], st["same_count"] = digest, 0
 
+    labeled, tokens, raw = [], set(), {}
     t0 = time.time()
-    labeled, tokens, raw = ocr(img)
-    rec.update({"labeled": labeled, "tokens": sorted(tokens), "raw": raw,
+    if not same_image:  # skip reading an image we already read
+        labeled, tokens, raw = ocr(img)
+    rec.update({"image_labeled": labeled, "tokens": sorted(tokens), "raw": raw,
                 "ocr_seconds": round(time.time() - t0, 1)})
-    print(f"{s['key']}: labeled={labeled} tokens={sorted(tokens)}")
+    # Pin codes count as labeled (the streamer typed them), and come first
+    labeled = pin_codes + [c for c in labeled if c not in pin_codes]
+    rec["labeled"] = labeled
+    print(f"{s['key']}: pin={pin_codes} image={rec['image_labeled']} tokens={sorted(tokens)}")
 
     decision = "nothing"
     found = st.get("found_code")
@@ -380,8 +442,9 @@ def check_stream(s, st):
         code = labeled[0]
         st["found_code"] = code
         record_found(code, s, "labeled")
-        decision = f"labeled code {code}"
-        alert(f"Code found on {tag}: `{code}`\n{stream_info(s)}\n{s['url']}")
+        src = "pinned message" if code in pin_codes else "screen"
+        decision = f"labeled code {code} (from {src})"
+        alert(f"Code found on {tag} ({src}): `{code}`\n{stream_info(s)}\n{s['url']}")
     else:
         # No label: only trust a token seen in two checks in a row
         prev = set(st.get("prev_tokens", []))
@@ -401,6 +464,7 @@ def check_stream(s, st):
     tok_list = ", ".join(sorted(tokens)[:15]) or "-"
     monitor(f"**{tag}** {datetime.now(BKK):%H:%M}\n"
             f"{stream_info(s)}\n"
+            f"Pinned: {' / '.join(rec.get('pins', [])) or '-'}\n"
             f"Labeled: {', '.join(labeled) or '-'}\n"
             f"Other caps text: {tok_list}\n"
             f"Decision: {decision}", img, rec.get("image_file", "preview.jpg"))

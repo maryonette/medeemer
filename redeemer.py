@@ -51,6 +51,7 @@ MESSAGES = {
     "คุณใช้โค้ดนี้ไปแล้ว": "already_used",
     "โค้ดนี้หมดอายุแล้ว": "expired",
     "กรุณากรอกโค้ดให้ถูกต้อง": "invalid",
+    "กรุณาเข้าสู่ระบบก่อน": "not_logged_in",
 }
 
 # A candidate code: letters/digits plus a few safe symbols, 4-64 chars.
@@ -253,12 +254,16 @@ def main():
         status, detail = redeem(s, action_id, code)
         print(f"{code}: {status} {detail}")
 
-        if status in ("error", "unknown"):
+        if status in ("error", "unknown", "not_logged_in"):
             # Leave this code queued and stop - don't keep hitting the site
             save_state(state)
             if results:
                 alert("TailsTopia redeem results:\n" + "\n".join(results))
-            hint = "Session cookie may have expired." if status == "error" else "Unrecognized reply, maybe a rate limit."
+            hint = {
+                "not_logged_in": "Site says NOT LOGGED IN. Update the SITE_COOKIE secret: "
+                                 "__Secure-authjs.session-token=<value>. Redeem this code by hand meanwhile.",
+                "error": "Session cookie may have expired.",
+            }.get(status, "Unrecognized reply, maybe a rate limit.")
             alert(f"Stopped at `{code}`: {detail}\n{hint}")
             sys.exit(1)
 
