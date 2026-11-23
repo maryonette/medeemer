@@ -75,13 +75,19 @@ jobs:
         run: python fetcher.py --plan
 
       # Heavy part only runs while a stream is on
+      # yt-dlp needs a JavaScript runtime to get YouTube video links
+      - uses: denoland/setup-deno@v2
+        if: steps.plan.outputs.active == 'true'
+        with:
+          deno-version: v2.x
+
       - name: Install Tesseract, ffmpeg, yt-dlp
         if: steps.plan.outputs.active == 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-tha
           which ffmpeg || sudo apt-get install -y -qq ffmpeg
-          pip install -U yt-dlp rapidocr_onnxruntime
+          pip install -U "yt-dlp[default]" rapidocr_onnxruntime
 
       - name: Check streams
         if: steps.plan.outputs.active == 'true'

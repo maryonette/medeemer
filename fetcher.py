@@ -265,7 +265,7 @@ def grab_youtube_frame(video_id):
     If YT_COOKIES is set (cookies.txt content from a throwaway Google account),
     it's passed to yt-dlp to get past YouTube's "confirm you're not a bot" check."""
     try:
-        cmd = ["yt-dlp", "-g", "-f", "best[height<=720]/best", "--no-warnings"]
+        cmd = ["yt-dlp", "-g", "-f", "best[height<=720]/best/bestvideo[height<=720]/bestvideo", "--no-warnings"]
         cookies = os.environ.get("YT_COOKIES", "").strip()
         cookie_file = None
         if cookies:
