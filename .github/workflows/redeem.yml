@@ -81,7 +81,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-tha
           which ffmpeg || sudo apt-get install -y -qq ffmpeg
-          pip install -U yt-dlp
+          pip install -U yt-dlp rapidocr_onnxruntime
 
       - name: Check streams
         if: steps.plan.outputs.active == 'true'
@@ -90,6 +90,7 @@ jobs:
           DISCORD_SCHEDULE_CHANNEL_ID: ${{ secrets.DISCORD_SCHEDULE_CHANNEL_ID }}
           ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
           MONITOR_WEBHOOK: ${{ secrets.MONITOR_WEBHOOK }}
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
         run: python fetcher.py
 
       # Images + raw recognized text from every check, for reviewing later

@@ -70,6 +70,8 @@ LABEL_RE = re.compile(
     r"\s*([A-Z0-9]{4,20})(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+# Game UI stats like ATK61, CHA132, LV68, FPS60 - never codes
+UI_STAT_RE = re.compile(r"^(?:ATK|DEF|AGI|VIT|INT|CHA|TAL|LCK|LV|LVL|HP|MP|SP|EXP|FPS|PING|SPD)\d+$")
 TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z0-9]{5,16}(?![A-Za-z0-9])")
 
 
@@ -259,13 +261,24 @@ def get_image(s):
 
 
 def grab_youtube_frame(video_id):
-    """One real frame from a live YouTube stream via yt-dlp + ffmpeg. Returns (bytes, error)."""
+    """One real frame from a live YouTube stream via yt-dlp + ffmpeg. Returns (bytes, error).
+    If YT_COOKIES is set (cookies.txt content from a throwaway Google account),
+    it's passed to yt-dlp to get past YouTube's "confirm you're not a bot" check."""
     try:
-        r = subprocess.run(
-            ["yt-dlp", "-g", "-f", "best[height<=720]/best", "--no-warnings",
-             f"https://www.youtube.com/watch?v={video_id}"],
-            capture_output=True, text=True, timeout=90,
-        )
+        cmd = ["yt-dlp", "-g", "-f", "best[height<=720]/best", "--no-warnings"]
+        cookies = os.environ.get("YT_COOKIES", "").strip()
+        cookie_file = None
+        if cookies:
+            cookie_file = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False)
+            cookie_file.write(cookies + "\n")
+            cookie_file.close()
+            cmd += ["--cookies", cookie_file.name]
+        try:
+            r = subprocess.run(cmd + [f"https://www.youtube.com/watch?v={video_id}"],
+                               capture_output=True, text=True, timeout=90)
+        finally:
+            if cookie_file:
+                os.unlink(cookie_file.name)
         url = r.stdout.strip().splitlines()[0] if r.stdout.strip() else ""
         if not url:
             return None, (r.stderr.strip().splitlines() or ["yt-dlp gave no URL"])[-1][:200]
@@ -404,12 +417,63 @@ def masks(img):
     yield "gray", ImageOps.autocontrast(rgb.convert("L"))
 
 
+BIG_TEXT = 0.035   # code-like words taller than this share of the image count as labeled
+_RAPID = None
+
+
+def rapid_words(image_bytes):
+    """Neural text reader (RapidOCR). Much better than Tesseract on stream fonts,
+    but English/Chinese only. Returns [(text, height in px, confidence)]."""
+    global _RAPID
+    if _RAPID is None:
+        from rapidocr_onnxruntime import RapidOCR
+        _RAPID = RapidOCR()
+    result, _ = _RAPID(image_bytes)
+    out = []
+    for box, text, conf in result or []:
+        ys = [pt[1] for pt in box]
+        out.append((text, max(ys) - min(ys), float(conf)))
+    return out
+
+
+def edit_distance(a, b):
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
+def is_code_like(tok):
+    return bool(re.search(r"\d", tok) and re.search(r"[A-Z]", tok))
+
+
 def ocr(image_bytes):
-    """Return (labeled codes, other all-caps tokens, raw text per filter)."""
+    """Return (labeled codes, other all-caps tokens, raw text per reader).
+
+    RapidOCR reads the words (accurate spelling). Tesseract with Thai runs on
+    color-filtered copies only to spot labels like "โค้ด :" / "code:" / "tailstopia:";
+    a labeled code takes RapidOCR's closest spelling."""
     from PIL import Image
 
-    img = Image.open(io.BytesIO(image_bytes))
-    labeled, tokens, raw = [], set(), {}
+    img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    raw = {}
+
+    # 1. RapidOCR: the words
+    words = rapid_words(image_bytes)
+    raw["rapid"] = [f"{t} ({c:.2f})" for t, _, c in words]
+    tokens, heights = set(), {}
+    for text, height, _ in words:
+        for tok in TOKEN_RE.findall(text):
+            if tok in STOPWORDS or tok.isdigit() or UI_STAT_RE.match(tok):
+                continue
+            tokens.add(tok)
+            heights[tok] = max(heights.get(tok, 0), height)
+
+    # 2. Tesseract (Thai + English): the labels
+    tess_labeled = []
     with tempfile.TemporaryDirectory() as tmp:
         for name, im in masks(img):
             path = os.path.join(tmp, f"{name}.png")
@@ -421,12 +485,23 @@ def ocr(image_bytes):
             raw[name] = text
             for m in LABEL_RE.finditer(text):
                 code = m.group(1)
-                # codes are all caps; need at least one letter (skips "HP : 4400")
-                if code.isupper() and code not in labeled and code not in STOPWORDS:
-                    labeled.append(code)
-            for tok in TOKEN_RE.findall(text):
-                if tok not in STOPWORDS and not tok.isdigit():
-                    tokens.add(tok)
+                if code.isupper() and code not in tess_labeled and code not in STOPWORDS:
+                    tess_labeled.append(code)
+
+    # 3. Labeled codes, spelled the way RapidOCR read them when there's a close match
+    labeled = []
+    for code in tess_labeled:
+        close = sorted(tokens, key=lambda t: edit_distance(code, t))
+        best = close[0] if close and edit_distance(code, close[0]) <= max(2, len(code) // 3) else code
+        if best not in labeled:
+            labeled.append(best)
+
+    # 4. Big code-like text (letters + digits, 6-16 long, large on screen) counts as labeled
+    for tok, h in heights.items():
+        if h / img.height >= BIG_TEXT and 6 <= len(tok) <= 16 and is_code_like(tok) and tok not in labeled:
+            labeled.append(tok)
+            raw.setdefault("big_text", []).append(tok)
+
     # drop partial reads that are inside a longer read ("NXD343" inside "JWNXD343")
     tokens = {t for t in tokens if not any(t != o and t in o for o in tokens)}
     labeled = [c for c in labeled if not any(c != o and c in o for o in labeled)]
@@ -601,7 +676,8 @@ def check_stream(s, st):
             st["token_streak"] = {t: prev.get(t, 0) + 1 for t in tokens}
         streak = st.get("token_streak", {})
         alerted = st.setdefault("guesses", [])
-        ready = [t for t, n in streak.items() if n >= GUESS_CHECKS and t not in alerted]
+        ready = [t for t, n in streak.items()
+                 if n >= GUESS_CHECKS and t not in alerted and len(t) >= 6]
         for tok in sorted(ready, key=lambda t: (-streak[t], -len(t))):
             if len(alerted) >= MAX_GUESSES_PER_STREAM:
                 break
