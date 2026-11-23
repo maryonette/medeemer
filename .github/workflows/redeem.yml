@@ -75,9 +75,13 @@ jobs:
         run: python fetcher.py --plan
 
       # Heavy part only runs while a stream is on
-      - name: Install Tesseract
+      - name: Install Tesseract, ffmpeg, yt-dlp
         if: steps.plan.outputs.active == 'true'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-tha
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-tha
+          which ffmpeg || sudo apt-get install -y -qq ffmpeg
+          pip install -U yt-dlp
 
       - name: Check streams
         if: steps.plan.outputs.active == 'true'

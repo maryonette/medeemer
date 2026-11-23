@@ -242,11 +242,46 @@ def get_image(s):
         return r.content, "ok"
 
     # YouTube live thumbnail; try sizes from biggest
-    for name in ("maxresdefault_live", "sddefault_live", "hqdefault_live"):
-        r = sess.get(f"https://i.ytimg.com/vi/{s['id']}/{name}.jpg?t={bust}", timeout=20)
-        if r.status_code == 200 and len(r.content) > 2000:
-            return r.content, "ok"
+    for size in ("maxresdefault", "sddefault", "hqdefault"):
+        live = sess.get(f"https://i.ytimg.com/vi/{s['id']}/{size}_live.jpg?t={bust}", timeout=20)
+        if live.status_code != 200 or len(live.content) < 2000:
+            continue
+        # A custom thumbnail makes the "_live" image identical to the normal one:
+        # it's a poster, not the stream. Grab a real frame instead.
+        plain = sess.get(f"https://i.ytimg.com/vi/{s['id']}/{size}.jpg?t={bust}", timeout=20)
+        if plain.status_code == 200 and plain.content == live.content:
+            frame, err = grab_youtube_frame(s["id"])
+            if frame:
+                return frame, "ok (frame, custom thumbnail)"
+            return None, f"no screen (custom thumbnail, frame grab failed: {err})"
+        return live.content, "ok"
     return None, "offline"
+
+
+def grab_youtube_frame(video_id):
+    """One real frame from a live YouTube stream via yt-dlp + ffmpeg. Returns (bytes, error)."""
+    try:
+        r = subprocess.run(
+            ["yt-dlp", "-g", "-f", "best[height<=720]/best", "--no-warnings",
+             f"https://www.youtube.com/watch?v={video_id}"],
+            capture_output=True, text=True, timeout=90,
+        )
+        url = r.stdout.strip().splitlines()[0] if r.stdout.strip() else ""
+        if not url:
+            return None, (r.stderr.strip().splitlines() or ["yt-dlp gave no URL"])[-1][:200]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "frame.jpg")
+            f = subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", url, "-frames:v", "1", "-q:v", "2", out],
+                capture_output=True, text=True, timeout=90,
+            )
+            if os.path.exists(out):
+                return Path(out).read_bytes(), None
+            return None, (f.stderr.strip().splitlines() or ["ffmpeg made no frame"])[-1][:200]
+    except FileNotFoundError as e:
+        return None, f"tool missing: {e.filename}"
+    except subprocess.TimeoutExpired:
+        return None, "timed out"
 
 
 # ---------------------------------------------------------------- Twitch pins
@@ -279,6 +314,59 @@ def get_twitch_pins(login):
         if text:
             pins.append(text)
     return pins
+
+
+def get_youtube_chat(video_id):
+    """Return (pinned banner texts, [(role, text)] recent messages from the streamer or mods).
+    Reads the starting data of YouTube's live chat page; no login needed."""
+    r = requests.get(
+        f"https://www.youtube.com/live_chat?v={video_id}",
+        headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
+        cookies={"SOCS": "CAI", "CONSENT": "YES+"},  # skip the EU consent page
+        timeout=20,
+    )
+    r.raise_for_status()
+    m = re.search(r'(?:window\["ytInitialData"\]|var ytInitialData)\s*=\s*(\{.+?\});\s*</script>', r.text, re.S)
+    if not m:
+        raise RuntimeError("live chat data not found (chat off, or YouTube blocked the request)")
+    data = json.loads(m.group(1))
+
+    def runs_text(o):
+        out = []
+        def walk(x):
+            if isinstance(x, dict):
+                if isinstance(x.get("runs"), list):
+                    out.append("".join(rr.get("text", "") for rr in x["runs"]))
+                for v in x.values():
+                    walk(v)
+            elif isinstance(x, list):
+                for v in x:
+                    walk(v)
+        walk(o)
+        return " ".join(t for t in out if t)
+
+    banners, msgs = [], []
+    def walk(x):
+        if isinstance(x, dict):
+            if "liveChatBannerRenderer" in x:
+                t = runs_text(x["liveChatBannerRenderer"].get("contents"))
+                if t:
+                    banners.append(t)
+            if "liveChatTextMessageRenderer" in x:
+                m2 = x["liveChatTextMessageRenderer"]
+                badges = {((b.get("liveChatAuthorBadgeRenderer") or {}).get("icon") or {}).get("iconType")
+                          for b in m2.get("authorBadges", [])}
+                role = "owner" if "OWNER" in badges else "mod" if "MODERATOR" in badges else None
+                if role:
+                    msgs.append((role, runs_text(m2.get("message"))))
+                return  # don't also count this message's text as anything else
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+    walk(data)
+    return list(dict.fromkeys(banners)), msgs
 
 
 def codes_from_text(text):
@@ -373,36 +461,82 @@ def check_stream(s, st):
 
     img, status = get_image(s)
     rec["status"] = status
-    if status != "ok":
+    if status == "offline":
         print(f"{s['key']}: offline / not started")
         log_check(rec)
         return
 
-    # Twitch pinned chat message (typed text, more reliable than reading the image)
-    pin_codes = []
-    if s["platform"] == "twitch":
-        try:
+    # Pinned message (typed by the streamer, more reliable than reading the image).
+    # YouTube also: labeled codes typed in chat by the streamer or a mod count the same.
+    pin_codes, chat_guesses, code_source = [], [], {}
+    try:
+        if s["platform"] == "twitch":
             pins = get_twitch_pins(s["id"])
-            rec["pins"] = pins
-            for p in pins:
-                pin_codes += [c for c in codes_from_text(p) if c not in pin_codes]
-            rec["pin_codes"] = pin_codes
-        except Exception as e:
-            rec["pin_error"] = repr(e)
-            print(f"{s['key']}: pin check failed {e!r}")
+        else:
+            pins, staff_msgs = get_youtube_chat(s["id"])
+            rec["staff_chat"] = [f"{role}: {t}" for role, t in staff_msgs]
+            for _, t in staff_msgs:
+                labeled_only = [m.group(1) for m in LABEL_RE.finditer(t)
+                                if m.group(1).isupper() and m.group(1) not in STOPWORDS]
+                for c in labeled_only:
+                    if c not in pin_codes:
+                        pin_codes.append(c)
+                        code_source[c] = "streamer/mod chat"
+                chat_guesses += [c for c in codes_from_text(t)
+                                 if c not in labeled_only and c not in chat_guesses
+                                 and re.search(r"\d", c) and re.search(r"[A-Z]", c)]
+        rec["pins"] = pins
+        for p in pins:
+            for c in codes_from_text(p):
+                code_source[c] = "pinned message"  # pin wins as the source
+                if c not in pin_codes:
+                    pin_codes.insert(0, c)
+        rec["pin_codes"] = pin_codes
+    except Exception as e:
+        rec["pin_error"] = repr(e)
+        print(f"{s['key']}: pin/chat check failed {e!r}")
+
+    # Unlabeled letters+digits typed by the streamer/mod in YouTube chat: alert as possible
+    guessed = st.setdefault("guesses", [])
+    for c in chat_guesses:
+        if c not in guessed and c not in pin_codes and len(guessed) < MAX_GUESSES_PER_STREAM:
+            guessed.append(c)
+            record_found(c, s, "guess (streamer/mod chat)")
+            alert(f"Possible code on {tag} (typed by streamer/mod in chat, no label): `{c}`\n"
+                  f"{stream_info(s)}\n{s['url']}")
+
+    if img is None and not pin_codes:
+        # Can't see the screen (custom thumbnail and frame grab failed) and nothing in pins/chat
+        rec["decision"] = "no screen"
+        log_check(rec)
+        if not st.get("no_screen_alerted"):
+            st["no_screen_alerted"] = True
+            alert(f"Fetcher: can't see the screen of {tag}: {status}. "
+                  f"Pins/chat are still checked. Watch the stream yourself for on-screen codes.\n"
+                  f"{stream_info(s)}\n{s['url']}")
+        monitor(f"**{tag}** {datetime.now(BKK):%H:%M}\n{stream_info(s)}\n"
+                f"Pinned: {' / '.join(rec.get('pins', [])) or '-'}\n"
+                f"Screen: {status}\nDecision: nothing")
+        return
 
     # A code in the pin is typed by the streamer: treat it as confirmed right away.
     # No screen reading, no confirmation checks; the stream is done.
     if pin_codes and not st.get("found_code"):
         code = pin_codes[0]
         st["found_code"], st["done"] = code, True
-        record_found(code, s, "pin (confirmed)")
-        rec["decision"] = f"pin code {code} (confirmed, stream done)"
+        src = code_source.get(code, "pinned message")
+        record_found(code, s, f"{src} (confirmed)")
+        rec["decision"] = f"{src} code {code} (confirmed, stream done)"
         log_check(rec, img)
-        alert(f"Code found on {tag} (pinned message, confirmed): `{code}`\n{stream_info(s)}\n{s['url']}")
+        alert(f"Code found on {tag} ({src}, confirmed): `{code}`\n{stream_info(s)}\n{s['url']}")
         monitor(f"**{tag}** {datetime.now(BKK):%H:%M}\n{stream_info(s)}\n"
                 f"Pinned: {' / '.join(rec.get('pins', []))}\n"
                 f"Decision: {rec['decision']}", img, rec.get("image_file", "preview.jpg"))
+        return
+
+    if img is None:  # no screen to read (custom thumbnail, frame grab failed)
+        rec["decision"] = "no screen"
+        log_check(rec)
         return
 
     digest = hashlib.md5(img).hexdigest()
@@ -486,6 +620,7 @@ def check_stream(s, st):
     monitor(f"**{tag}** {datetime.now(BKK):%H:%M}\n"
             f"{stream_info(s)}\n"
             f"Pinned: {' / '.join(rec.get('pins', [])) or '-'}\n"
+            f"Screen: {status}\n"
             f"Labeled: {', '.join(labeled) or '-'}\n"
             f"Other caps text: {tok_list}\n"
             f"Decision: {decision}", img, rec.get("image_file", "preview.jpg"))
