@@ -1,0 +1,348 @@
+"""
+TailsTopia stream code fetcher (separate from the redeemer).
+
+Reads a Discord channel where stream links and times are posted, and while a
+stream's time window is active, grabs the platform's live preview image and
+reads codes from it with Tesseract. Found codes are sent to the alert webhook
+and appended to found_codes.json. It does NOT redeem anything.
+
+Platforms: Twitch (live preview image), YouTube (live thumbnail). TikTok skipped.
+
+Environment variables:
+  DISCORD_AUTH                 Same as the redeemer (reads Discord)
+  DISCORD_SCHEDULE_CHANNEL_ID  Channel where stream links + times are posted
+  ALERT_WEBHOOK                Discord webhook for alerts (optional)
+
+Usage:
+  python fetcher.py --plan     Only prints active=true/false (for the workflow)
+  python fetcher.py            Full check
+"""
+
+import hashlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import requests
+
+BKK = timezone(timedelta(hours=7))
+DISCORD_API = "https://discord.com/api/v10"
+STATE_FILE = Path(os.environ.get("FETCH_STATE_FILE", "fetch_state.json"))
+FOUND_FILE = Path(os.environ.get("FOUND_FILE", "found_codes.json"))
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+)
+
+START_EARLY = timedelta(minutes=5)    # start checking a bit before the posted time
+END_LATE = timedelta(minutes=30)      # keep checking a bit after the posted end
+MAX_GUESSES_PER_STREAM = 2            # unlabeled codes alerted per stream, at most
+
+# Words that show up in all caps on overlays/game UI and are never codes
+STOPWORDS = {
+    "LIVE", "MANA", "SCORE", "TIME", "PING", "FPS", "MENU", "ITEM", "GUILD", "QUEST",
+    "SKILL", "SYSTEM", "NETWORK", "ADVANCEMODE", "TAILSTOPIA", "TAILS", "TOPIA", "CODE",
+    "LEVEL", "SUBSCRIBE", "FOLLOW", "DONATE", "TWITCH", "YOUTUBE", "TIKTOK", "CHAT",
+    "ONLINE", "OFFLINE", "PLAYER", "PARTY", "BOSS", "STAGE", "ROUND", "READY", "START",
+}
+
+# "<label> : CODE" where label is Thai "code", English "code", or "tailstopia"
+LABEL_RE = re.compile(
+    r"(?:โค้ด|โค๊ด|โคด|ค้ด|code|c0de|tails\s*topia|ta[il1]{2}st[o0]p[il1]a)\s*[:：;.\-=]*\s*([A-Z0-9]{4,20})",
+    re.IGNORECASE,
+)
+TOKEN_RE = re.compile(r"\b[A-Z0-9]{5,16}\b")
+
+
+# ---------------------------------------------------------------- helpers
+
+def env(name, required=True):
+    v = os.environ.get(name, "").strip()
+    if required and not v:
+        sys.exit(f"Missing environment variable: {name}")
+    return v
+
+
+def load_json(path, default):
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return default
+
+
+def save_json(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def alert(text):
+    print(text)
+    hook = env("ALERT_WEBHOOK", required=False)
+    if hook:
+        try:
+            r = requests.post(hook, json={"content": text[:1900]}, timeout=15)
+            if r.status_code >= 300:
+                print(f"Alert failed: HTTP {r.status_code}")
+        except requests.RequestException as e:
+            print(f"Alert failed: {e}")
+
+
+# ---------------------------------------------------------------- schedule
+
+def fetch_schedule_messages():
+    r = requests.get(
+        f"{DISCORD_API}/channels/{env('DISCORD_SCHEDULE_CHANNEL_ID')}/messages",
+        headers={"Authorization": env("DISCORD_AUTH"), "User-Agent": USER_AGENT},
+        params={"limit": 30},
+        timeout=20,
+    )
+    if r.status_code in (401, 403):
+        alert(f"Fetcher: Discord auth failed ({r.status_code}) on the schedule channel.")
+        sys.exit(1)
+    r.raise_for_status()
+    return r.json()
+
+
+def platform_of(url):
+    u = url.lower()
+    if "twitch.tv/" in u:
+        m = re.search(r"twitch\.tv/([a-z0-9_]+)", u)
+        return ("twitch", m.group(1)) if m else (None, None)
+    if "youtube.com" in u or "youtu.be" in u:
+        m = (re.search(r"youtube\.com/live/([\w-]{11})", url)
+             or re.search(r"[?&]v=([\w-]{11})", url)
+             or re.search(r"youtu\.be/([\w-]{11})", url))
+        return ("youtube", m.group(1)) if m else (None, None)
+    if "tiktok.com" in u:
+        return ("tiktok", None)
+    return (None, None)
+
+
+def parse_schedule(text, posted_at):
+    """Return (start, end) datetimes in Bangkok time, or None.
+
+    Handles: 23/11/2569 (Thai year), 22/11/26, no date (use post date),
+    14.00 - 18.00, 21:10 - 00:30, 22.15-1.15 น, end past midnight.
+    """
+    t = re.search(r"(\d{1,2})[.:](\d{2})\s*(?:-|–|—|~|ถึง|to)\s*(\d{1,2})[.:](\d{2})", text)
+    if not t:
+        return None
+    sh, sm, eh, em = map(int, t.groups())
+
+    d = re.search(r"\b(\d{1,2})/(\d{1,2})/(\d{2,4})\b", text)
+    if d:
+        day, month, year = map(int, d.groups())
+        if year > 2400:
+            year -= 543          # Thai Buddhist year
+        elif year < 100:
+            year += 2000
+        try:
+            base = datetime(year, month, day, tzinfo=BKK)
+        except ValueError:
+            return None
+    else:
+        p = posted_at.astimezone(BKK)
+        base = datetime(p.year, p.month, p.day, tzinfo=BKK)
+
+    try:
+        start = base.replace(hour=sh % 24, minute=sm)
+        end = base.replace(hour=eh % 24, minute=em)
+    except ValueError:
+        return None
+    if end <= start:
+        end += timedelta(days=1)  # runs past midnight
+    if not d and end < posted_at.astimezone(BKK):
+        start += timedelta(days=1)  # posted after the time already passed: means tomorrow
+        end += timedelta(days=1)
+    return start, end
+
+
+def build_streams(messages):
+    streams = []
+    for m in messages:
+        text = m.get("content", "")
+        posted = datetime.fromisoformat(m["timestamp"].replace("Z", "+00:00"))
+        window = parse_schedule(text, posted)
+        if not window:
+            continue
+        for url in re.findall(r"https?://\S+", text):
+            platform, ident = platform_of(url)
+            if platform in ("twitch", "youtube"):
+                key = f"{platform}:{ident}:{window[0].isoformat()}"
+                streams.append({"key": key, "platform": platform, "id": ident,
+                                "url": url, "start": window[0], "end": window[1]})
+    # de-duplicate (same stream posted twice)
+    return list({s["key"]: s for s in streams}.values())
+
+
+def active_streams(streams, now):
+    return [s for s in streams if s["start"] - START_EARLY <= now <= s["end"] + END_LATE]
+
+
+# ---------------------------------------------------------------- images
+
+def get_image(s):
+    """Return (image bytes, status). status: 'ok', 'offline'."""
+    sess = requests.Session()
+    sess.headers["User-Agent"] = USER_AGENT
+    bust = int(time.time())
+    if s["platform"] == "twitch":
+        url = f"https://static-cdn.jtvnw.net/previews-ttv/live_user_{s['id']}-1280x720.jpg?t={bust}"
+        r = sess.get(url, timeout=20)
+        if r.status_code != 200 or "404_preview" in r.url:
+            return None, "offline"
+        return r.content, "ok"
+
+    # YouTube live thumbnail; try sizes from biggest
+    for name in ("maxresdefault_live", "sddefault_live", "hqdefault_live"):
+        r = sess.get(f"https://i.ytimg.com/vi/{s['id']}/{name}.jpg?t={bust}", timeout=20)
+        if r.status_code == 200 and len(r.content) > 2000:
+            return r.content, "ok"
+    return None, "offline"
+
+
+# ---------------------------------------------------------------- OCR
+
+def masks(img):
+    """Yield black-text-on-white images, one per color filter.
+    Codes have shown up in white and yellow; 'bright' and 'dark' catch other colors."""
+    from PIL import Image, ImageOps
+    import numpy as np
+
+    rgb = img.convert("RGB")
+    rgb = rgb.resize((rgb.width * 2, rgb.height * 2), Image.LANCZOS)
+    a = np.asarray(rgb).astype(int)
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    mx, mn = a.max(axis=2), a.min(axis=2)
+
+    filters = {
+        "white": (mn > 185) & (mx - mn < 45),
+        "yellow": (r > 170) & (g > 140) & (b < 130) & (r - b > 70),
+        "bright": mx > 215,
+        "dark": mx < 50,
+    }
+    for name, mask in filters.items():
+        out = np.where(mask, 0, 255).astype("uint8")   # text black, rest white
+        yield name, Image.fromarray(out)
+    yield "gray", ImageOps.autocontrast(rgb.convert("L"))
+
+
+def ocr(image_bytes):
+    """Return (labeled codes, other all-caps tokens)."""
+    from PIL import Image
+
+    img = Image.open(io.BytesIO(image_bytes))
+    labeled, tokens = [], set()
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, im in masks(img):
+            path = os.path.join(tmp, f"{name}.png")
+            im.save(path)
+            text = subprocess.run(
+                ["tesseract", path, "-", "--psm", "11", "-l", "tha+eng"],
+                capture_output=True, text=True, timeout=60,
+            ).stdout
+            for m in LABEL_RE.finditer(text):
+                code = m.group(1)
+                if code.isupper() or code.isdigit():
+                    if code not in labeled and code.upper() not in STOPWORDS:
+                        labeled.append(code)
+            for tok in TOKEN_RE.findall(text):
+                if tok not in STOPWORDS and not tok.isdigit():
+                    tokens.add(tok)
+    return labeled, tokens
+
+
+# ---------------------------------------------------------------- main
+
+def record_found(code, s, kind):
+    found = load_json(FOUND_FILE, [])
+    found.append({"code": code, "stream": s["url"], "platform": s["platform"],
+                  "kind": kind, "found_at": datetime.now(BKK).isoformat()})
+    save_json(FOUND_FILE, found[-500:])
+
+
+def check_stream(s, st):
+    img, status = get_image(s)
+    if status != "ok":
+        print(f"{s['key']}: offline / not started")
+        return
+
+    digest = hashlib.md5(img).hexdigest()
+    if st.get("last_hash") == digest:
+        st["same_count"] = st.get("same_count", 0) + 1
+        if st["same_count"] >= 3 and not st.get("stale_alerted"):
+            st["stale_alerted"] = True
+            alert(f"Fetcher: preview image for {s['url']} hasn't changed in 3 checks "
+                  f"(custom thumbnail or stuck). Check the stream yourself.")
+        return
+    st["last_hash"], st["same_count"] = digest, 0
+
+    labeled, tokens = ocr(img)
+    print(f"{s['key']}: labeled={labeled} tokens={sorted(tokens)}")
+
+    if labeled:
+        code = labeled[0]
+        st["done"] = True  # one code per streamer
+        record_found(code, s, "labeled")
+        alert(f"Code found on {s['platform']} {s['id']}: `{code}`\n{s['url']}")
+        return
+
+    # No label: only trust a token seen in two checks in a row
+    prev = set(st.get("prev_tokens", []))
+    st["prev_tokens"] = sorted(tokens)
+    alerted = st.setdefault("guesses", [])
+    for tok in sorted(tokens & prev, key=len, reverse=True):
+        if len(alerted) >= MAX_GUESSES_PER_STREAM:
+            break
+        if tok not in alerted:
+            alerted.append(tok)
+            record_found(tok, s, "guess")
+            alert(f"Possible code on {s['platform']} {s['id']} (no label, seen twice): "
+                  f"`{tok}`\n{s['url']}")
+
+
+def main():
+    plan_only = "--plan" in sys.argv
+    now = datetime.now(BKK)
+    streams = build_streams(fetch_schedule_messages())
+    state = load_json(STATE_FILE, {})
+    todo = [s for s in active_streams(streams, now) if not state.get(s["key"], {}).get("done")]
+
+    if plan_only:
+        active = "true" if todo else "false"
+        print(f"active={active} ({len(todo)} stream(s))")
+        out = os.environ.get("GITHUB_OUTPUT")
+        if out:
+            with open(out, "a") as f:
+                f.write(f"active={active}\n")
+        return
+
+    for s in todo:
+        try:
+            check_stream(s, state.setdefault(s["key"], {}))
+        except Exception as e:  # one bad stream shouldn't stop the others
+            print(f"{s['key']}: error {e!r}")
+
+    # forget streams that ended over a day ago
+    cutoff = now - timedelta(days=1)
+    keep = {s["key"] for s in streams if s["end"] > cutoff}
+    state = {k: v for k, v in state.items() if k in keep}
+    save_json(STATE_FILE, state)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception:
+        import traceback
+        tb = traceback.format_exc()
+        print(tb)
+        alert(f"Fetcher crashed:\n```{tb[-1500:]}```")
+        sys.exit(1)

@@ -43,3 +43,64 @@ jobs:
         with:
           path: state.json
           key: redeem-state-${{ github.run_id }}
+
+  # Separate job: watches scheduled Twitch/YouTube streams for codes.
+  # Only alerts (webhook + found_codes.json), does not redeem.
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r requirements.txt
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            fetch_state.json
+            found_codes.json
+          key: fetch-state-${{ github.run_id }}
+          restore-keys: fetch-state-
+
+      # Cheap check: is any scheduled stream in its time window right now?
+      - name: Plan
+        id: plan
+        env:
+          DISCORD_AUTH: ${{ secrets.DISCORD_AUTH }}
+          DISCORD_SCHEDULE_CHANNEL_ID: ${{ secrets.DISCORD_SCHEDULE_CHANNEL_ID }}
+        run: python fetcher.py --plan
+
+      # Heavy part only runs while a stream is on
+      - name: Install Tesseract
+        if: steps.plan.outputs.active == 'true'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-tha
+
+      - name: Check streams
+        if: steps.plan.outputs.active == 'true'
+        env:
+          DISCORD_AUTH: ${{ secrets.DISCORD_AUTH }}
+          DISCORD_SCHEDULE_CHANNEL_ID: ${{ secrets.DISCORD_SCHEDULE_CHANNEL_ID }}
+          ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
+          MONITOR_WEBHOOK: ${{ secrets.MONITOR_WEBHOOK }}
+        run: python fetcher.py
+
+      # Images + raw recognized text from every check, for reviewing later
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.plan.outputs.active == 'true'
+        with:
+          name: fetch-logs-${{ github.run_id }}
+          path: fetch_logs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - uses: actions/cache/save@v4
+        if: always() && steps.plan.outputs.active == 'true'
+        with:
+          path: |
+            fetch_state.json
+            found_codes.json
+          key: fetch-state-${{ github.run_id }}

@@ -1,4 +1,6 @@
 state.json
+fetch_state.json
+found_codes.json
 .env
 __pycache__/
 *.pyc
