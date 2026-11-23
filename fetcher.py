@@ -214,7 +214,9 @@ def build_streams(messages):
             if platform in ("twitch", "youtube"):
                 key = f"{platform}:{ident}:{window[0].isoformat()}"
                 streams.append({"key": key, "platform": platform, "id": ident,
-                                "url": url, "start": window[0], "end": window[1]})
+                                "url": url, "start": window[0], "end": window[1],
+                                "posted_at": posted.astimezone(BKK),
+                                "posted_by": (m.get("author") or {}).get("username", "?")})
     # de-duplicate (same stream posted twice)
     return list({s["key"]: s for s in streams}.values())
 
@@ -302,16 +304,28 @@ def ocr(image_bytes):
 
 # ---------------------------------------------------------------- main
 
+def stream_info(s):
+    """One line: when the schedule was posted and the stream's time window (Bangkok time)."""
+    return (f"Posted {s['posted_at']:%d/%m %H:%M} by {s['posted_by']} | "
+            f"window {s['start']:%d/%m %H:%M}-{s['end']:%H:%M}")
+
+
 def record_found(code, s, kind):
     found = load_json(FOUND_FILE, [])
     found.append({"code": code, "stream": s["url"], "platform": s["platform"],
-                  "kind": kind, "found_at": datetime.now(BKK).isoformat()})
+                  "kind": kind, "found_at": datetime.now(BKK).isoformat(),
+                  "schedule_posted_at": s["posted_at"].isoformat(),
+                  "schedule_posted_by": s["posted_by"],
+                  "window_start": s["start"].isoformat(), "window_end": s["end"].isoformat()})
     save_json(FOUND_FILE, found[-500:])
 
 
 def check_stream(s, st):
     rec = {"time": datetime.now(BKK).isoformat(timespec="seconds"), "key": s["key"],
-           "platform": s["platform"], "id": s["id"], "url": s["url"]}
+           "platform": s["platform"], "id": s["id"], "url": s["url"],
+           "schedule_posted_at": s["posted_at"].isoformat(timespec="seconds"),
+           "schedule_posted_by": s["posted_by"],
+           "window_start": s["start"].isoformat(), "window_end": s["end"].isoformat()}
     tag = f"{s['platform']} {s['id']}"
 
     img, status = get_image(s)
@@ -361,13 +375,13 @@ def check_stream(s, st):
         if n >= CONFIRM_CHECKS:
             st["done"] = True  # one code per streamer
             summary = ", ".join(st["confirm_results"])
-            monitor(f"**{tag}** finished. Code `{found}`, confirmation checks: {summary}")
+            monitor(f"**{tag}** finished. Code `{found}`, confirmation checks: {summary}\n{stream_info(s)}")
     elif labeled:
         code = labeled[0]
         st["found_code"] = code
         record_found(code, s, "labeled")
         decision = f"labeled code {code}"
-        alert(f"Code found on {tag}: `{code}`\n{s['url']}")
+        alert(f"Code found on {tag}: `{code}`\n{stream_info(s)}\n{s['url']}")
     else:
         # No label: only trust a token seen in two checks in a row
         prev = set(st.get("prev_tokens", []))
@@ -380,12 +394,13 @@ def check_stream(s, st):
                 alerted.append(tok)
                 record_found(tok, s, "guess")
                 decision = f"guess {tok}"
-                alert(f"Possible code on {tag} (no label, seen twice): `{tok}`\n{s['url']}")
+                alert(f"Possible code on {tag} (no label, seen twice): `{tok}`\n{stream_info(s)}\n{s['url']}")
 
     rec["decision"] = decision
     log_check(rec, img)
     tok_list = ", ".join(sorted(tokens)[:15]) or "-"
     monitor(f"**{tag}** {datetime.now(BKK):%H:%M}\n"
+            f"{stream_info(s)}\n"
             f"Labeled: {', '.join(labeled) or '-'}\n"
             f"Other caps text: {tok_list}\n"
             f"Decision: {decision}", img, rec.get("image_file", "preview.jpg"))
