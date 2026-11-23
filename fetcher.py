@@ -162,7 +162,13 @@ def platform_of(url):
         m = (re.search(r"youtube\.com/live/([\w-]{11})", url)
              or re.search(r"[?&]v=([\w-]{11})", url)
              or re.search(r"youtu\.be/([\w-]{11})", url))
-        return ("youtube", m.group(1)) if m else (None, None)
+        if m:
+            return ("youtube", m.group(1))
+        # Channel link (no video): resolved to the current live video at check time
+        c = (re.search(r"youtube\.com/(@[\w.\-]+)", url)
+             or re.search(r"youtube\.com/(channel/UC[\w-]{22})", url)
+             or re.search(r"youtube\.com/((?:c|user)/[\w.\-]+)", url))
+        return ("youtube", c.group(1)) if c else (None, None)
     if "tiktok.com" in u:
         return ("tiktok", None)
     return (None, None)
@@ -207,6 +213,26 @@ def parse_schedule(text, posted_at):
     return start, end
 
 
+def is_channel_ref(ident):
+    return bool(ident) and (ident.startswith("@") or "/" in ident)
+
+
+def resolve_youtube_live(ref):
+    """Channel (@handle, channel/UC..., c/name) -> video ID of its current live stream, or None."""
+    r = requests.get(
+        f"https://www.youtube.com/{ref}/live",
+        headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
+        cookies={"SOCS": "CAI", "CONSENT": "YES+"},
+        timeout=20,
+    )
+    if r.status_code != 200:
+        return None
+    canon = re.search(r'<link rel="canonical" href="[^"]*watch\?v=([\w-]{11})', r.text)
+    if canon and '"isLive":true' in r.text:
+        return canon.group(1)
+    return None
+
+
 def build_streams(messages):
     streams = []
     for m in messages:
@@ -215,8 +241,11 @@ def build_streams(messages):
         window = parse_schedule(text, posted)
         if not window:
             continue
-        for url in re.findall(r"https?://\S+", text):
-            platform, ident = platform_of(url)
+        links = [(url, *platform_of(url)) for url in re.findall(r"https?://\S+", text)]
+        has_video = any(p == "youtube" and not is_channel_ref(i) for _, p, i in links)
+        for url, platform, ident in links:
+            if platform == "youtube" and is_channel_ref(ident) and has_video:
+                continue  # same post also has the video link; don't check it twice
             if platform in ("twitch", "youtube"):
                 key = f"{platform}:{ident}:{window[0].isoformat()}"
                 streams.append({"key": key, "platform": platform, "id": ident,
@@ -576,6 +605,18 @@ def check_stream(s, st):
            "schedule_posted_by": s["posted_by"],
            "window_start": s["start"].isoformat(), "window_end": s["end"].isoformat()}
     tag = f"{s['platform']} {s['id']}"
+
+    if s["platform"] == "youtube" and is_channel_ref(s["id"]):
+        vid = resolve_youtube_live(s["id"])
+        rec["resolved_video"] = vid
+        if not vid:
+            rec["status"] = "offline"
+            print(f"{s['key']}: channel not live")
+            log_check(rec)
+            return
+        st["video_id"] = vid
+        s = dict(s, id=vid)  # the rest works on the video
+        tag = f"youtube {rec['id']} ({vid})"
 
     img, status = get_image(s)
     rec["status"] = status
