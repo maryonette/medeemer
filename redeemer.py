@@ -365,7 +365,13 @@ NOTES = {
 def format_result(code, source, parts):
     """Two lines per code:
          **R9F8BQ22** · twitch jiyuina
-         ✅ main  ✅ Pippy  ⚪ alt2 (already used)"""
+         ✅ main  ✅ Pippy  ⚪ alt2 (already used)
+    Logged-out accounts are left out. Returns None (code not reported) unless
+    at least 1 account succeeded or at least 2 failed."""
+    parts = [p for p in parts if p[1] != "not_logged_in"]
+    successes = sum(1 for p in parts if p[1] == "success")
+    if successes < 1 and len(parts) - successes < 2:
+        return None
     marks = []
     for name, status, detail in parts:
         note = NOTES.get(status, "")
@@ -376,6 +382,7 @@ def format_result(code, source, parts):
 
 
 def report(results, state):
+    results = [r for r in results if r]
     if not results:
         return
     left = len(state["pending"])
