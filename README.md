@@ -1,21 +1,24 @@
 # TailsTopia code redeemer
 
-Reads new posts in a Discord code channel every 10 minutes (GitHub Actions) and redeems each code on https://tailstopia.online/redeem.
+Runs on GitHub Actions, started every 10 minutes by cron-job.org.
 
-## Setup
-1. Push this repo to a **private** GitHub repo.
-2. Settings -> Secrets and variables -> Actions -> New repository secret:
-   - `SITE_COOKIE` - full `cookie` request header from DevTools on tailstopia.online
-   - `DISCORD_CHANNEL_ID` - right-click channel -> Copy Channel ID (Developer Mode on)
-   - `DISCORD_AUTH` - throwaway account token (no "Bot " prefix), or `Bot <token>` for a real bot
-   - `ALERT_WEBHOOK` (optional) - Discord webhook URL for result messages
-3. Actions tab -> "Redeem TailsTopia codes" -> Run workflow, to test.
+1. **fetch job** (`fetcher.py`): reads the stream schedule channel; during each stream's
+   time window checks Twitch/YouTube (preview image or frame, pinned message, streamer/mod
+   chat) for codes. Confirmed codes go to the redeem job.
+2. **redeem job** (`redeemer.py`): redeems codes from the Discord code channel and the
+   confirmed stream codes, on every account.
 
-## Run locally
-```
-pip install -r requirements.txt
-set SITE_COOKIE=...   (PowerShell: $env:SITE_COOKIE="...")
-python redeemer.py
-```
+## Discord channels (webhooks)
+| Secret | Channel | Gets |
+|---|---|---|
+| `ALERT_WEBHOOK` | Redeem report | Redeem results per code and account, login/rate-limit problems |
+| `CODES_WEBHOOK` | Confirmed codes | Confirmed codes, possible (unconfirmed) codes, "watch it yourself" notices (TikTok, screen not visible) |
+| `MONITOR_WEBHOOK` | Monitor | Every stream check with image, unreadable schedule posts, errors |
 
-Never commit cookies or tokens. `state.json` and `.env` are git-ignored.
+## Other secrets
+- `DISCORD_AUTH`, `DISCORD_CHANNEL_ID`, `DISCORD_SCHEDULE_CHANNEL_ID`
+- `SITE_COOKIES`: one account per line, `name|__Secure-authjs.session-token=<value>`
+  (falls back to `SITE_COOKIE` as a single account named `main`)
+- `YT_COOKIES`: cookies.txt from a throwaway Google account (YouTube frame grabs)
+
+Never commit cookies or tokens. State files are git-ignored.

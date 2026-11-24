@@ -2,7 +2,7 @@ name: Redeem TailsTopia codes
 
 on:
   schedule:
-    - cron: "3,13,23,33,43,53 * * * *"   # every 10 min, avoiding busy minutes
+    - cron: "3,13,23,33,43,53 * * * *"   # backup timer; cron-job.org triggers it on time
   workflow_dispatch:          # lets you run it by hand from the Actions tab
 
 concurrency:
@@ -10,42 +10,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  redeem:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - run: pip install -r requirements.txt
-
-      # Restore state.json (last message seen + codes tried) from the previous run
-      - uses: actions/cache/restore@v4
-        with:
-          path: state.json
-          key: redeem-state-${{ github.run_id }}
-          restore-keys: redeem-state-
-
-      - name: Run redeemer
-        env:
-          DISCORD_AUTH: ${{ secrets.DISCORD_AUTH }}
-          DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
-          SITE_COOKIE: ${{ secrets.SITE_COOKIE }}
-          ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
-        run: python redeemer.py
-
-      # Save state even if the run failed, so progress isn't lost
-      - uses: actions/cache/save@v4
-        if: always()
-        with:
-          path: state.json
-          key: redeem-state-${{ github.run_id }}
-
-  # Separate job: watches scheduled Twitch/YouTube streams for codes.
-  # Only alerts (webhook + found_codes.json), does not redeem.
+  # 1. Watches scheduled Twitch/YouTube streams for codes. Confirmed codes are
+  #    passed to the redeem job below (new_codes.json).
   fetch:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -67,11 +33,15 @@ jobs:
           restore-keys: fetch-state-
 
       # Cheap check: is any scheduled stream in its time window right now?
+      # Also sends one-time notices (TikTok streams, unreadable schedule posts).
       - name: Plan
         id: plan
         env:
           DISCORD_AUTH: ${{ secrets.DISCORD_AUTH }}
           DISCORD_SCHEDULE_CHANNEL_ID: ${{ secrets.DISCORD_SCHEDULE_CHANNEL_ID }}
+          ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
+          MONITOR_WEBHOOK: ${{ secrets.MONITOR_WEBHOOK }}
+          CODES_WEBHOOK: ${{ secrets.CODES_WEBHOOK }}
         run: python fetcher.py --plan
 
       # Heavy part only runs while a stream is on
@@ -96,8 +66,18 @@ jobs:
           DISCORD_SCHEDULE_CHANNEL_ID: ${{ secrets.DISCORD_SCHEDULE_CHANNEL_ID }}
           ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
           MONITOR_WEBHOOK: ${{ secrets.MONITOR_WEBHOOK }}
+          CODES_WEBHOOK: ${{ secrets.CODES_WEBHOOK }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
         run: python fetcher.py
+
+      # Confirmed codes for the redeem job
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: new-codes-${{ github.run_id }}
+          path: new_codes.json
+          if-no-files-found: ignore
+          retention-days: 1
 
       # Images + raw recognized text from every check, for reviewing later
       - uses: actions/upload-artifact@v4
@@ -108,10 +88,56 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      # Always saved, so one-time notices stay one-time
       - uses: actions/cache/save@v4
-        if: always() && steps.plan.outputs.active == 'true'
+        if: always()
         with:
           path: |
             fetch_state.json
             found_codes.json
           key: fetch-state-${{ github.run_id }}
+
+  # 2. Redeems codes from the Discord code channel + confirmed stream codes,
+  #    on every account. Runs even if the fetch job failed.
+  redeem:
+    needs: fetch
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r requirements.txt
+
+      # Restore state.json (last message seen + codes tried per account)
+      - uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: redeem-state-${{ github.run_id }}
+          restore-keys: redeem-state-
+
+      # Confirmed stream codes from the fetch job (missing when none were found)
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: new-codes-${{ github.run_id }}
+
+      - name: Run redeemer
+        env:
+          DISCORD_AUTH: ${{ secrets.DISCORD_AUTH }}
+          DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
+          SITE_COOKIES: ${{ secrets.SITE_COOKIES }}
+          SITE_COOKIE: ${{ secrets.SITE_COOKIE }}
+          ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
+        run: python redeemer.py
+
+      # Save state even if the run failed, so progress isn't lost
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: state.json
+          key: redeem-state-${{ github.run_id }}

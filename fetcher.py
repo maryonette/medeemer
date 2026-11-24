@@ -12,9 +12,15 @@ YouTube (live thumbnail). TikTok skipped.
 Environment variables:
   DISCORD_AUTH                 Same as the redeemer (reads Discord)
   DISCORD_SCHEDULE_CHANNEL_ID  Channel where stream links + times are posted
-  ALERT_WEBHOOK                Discord webhook for alerts (optional)
-  MONITOR_WEBHOOK              Discord webhook for the monitor channel (optional).
-                               Every check posts the preview image + what was read.
+  CODES_WEBHOOK                Discord webhook for the confirmed-codes channel: confirmed codes,
+                               possible (unconfirmed) codes, and "watch this stream yourself"
+                               notices (TikTok, screen not visible). Falls back to ALERT_WEBHOOK.
+  MONITOR_WEBHOOK              Discord webhook for the monitor channel: every check (preview
+                               image + what was read), warnings and errors.
+  ALERT_WEBHOOK                Fallback for the two above (the redeem report channel)
+
+Confirmed codes are also written to new_codes.json, which the workflow hands to the
+redeemer job (it redeems them on every account).
 
 Logs: every check saves the image and the raw text from each color filter to
 fetch_logs/ (image files + log.jsonl). The workflow uploads that folder as a
@@ -43,6 +49,8 @@ BKK = timezone(timedelta(hours=7))
 DISCORD_API = "https://discord.com/api/v10"
 STATE_FILE = Path(os.environ.get("FETCH_STATE_FILE", "fetch_state.json"))
 FOUND_FILE = Path(os.environ.get("FOUND_FILE", "found_codes.json"))
+NEW_CODES_FILE = Path(os.environ.get("NEW_CODES_FILE", "new_codes.json"))  # handed to the redeemer
+NOTICE_HOURS = 12   # schedule posts older than this don't get "can't read" / TikTok notices
 LOG_DIR = Path(os.environ.get("FETCH_LOG_DIR", "fetch_logs"))
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -96,9 +104,9 @@ def save_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
-def alert(text):
+def _post(text, *env_names):
     print(text)
-    hook = env("ALERT_WEBHOOK", required=False)
+    hook = next((env(n, required=False) for n in env_names if env(n, required=False)), None)
     if hook:
         try:
             r = requests.post(hook, json={"content": text[:1900]}, timeout=15)
@@ -106,6 +114,16 @@ def alert(text):
                 print(f"Alert failed: HTTP {r.status_code}")
         except requests.RequestException as e:
             print(f"Alert failed: {e}")
+
+
+def alert(text):
+    """Warnings and errors -> monitor channel."""
+    _post(text, "MONITOR_WEBHOOK", "ALERT_WEBHOOK")
+
+
+def codes_alert(text):
+    """Codes and things you should act on -> confirmed-codes channel."""
+    _post(text, "CODES_WEBHOOK", "ALERT_WEBHOOK")
 
 
 def monitor(text, image_bytes=None, filename="preview.jpg"):
@@ -254,6 +272,46 @@ def build_streams(messages):
                                 "posted_by": (m.get("author") or {}).get("username", "?")})
     # de-duplicate (same stream posted twice)
     return list({s["key"]: s for s in streams}.values())
+
+
+def schedule_notices(messages, state, now):
+    """Notify once per schedule post about things the bot can't handle:
+    TikTok streams (watch yourself), posts with stream links but no readable time,
+    and links it doesn't understand."""
+    notified = state.setdefault("_notified", [])
+    for m in messages:
+        posted = datetime.fromisoformat(m["timestamp"].replace("Z", "+00:00"))
+        if now - posted > timedelta(hours=NOTICE_HOURS):
+            continue
+        text = m.get("content", "")
+        urls = re.findall(r"https?://\S+", text)
+        if not urls:
+            continue
+        who = (m.get("author") or {}).get("username", "?")
+        when = f"{posted.astimezone(BKK):%d/%m %H:%M}"
+        window = parse_schedule(text, posted)
+        links = [(u, *platform_of(u)) for u in urls]
+        known = [l for l in links if l[1] in ("twitch", "youtube", "tiktok")]
+
+        def once(kind, send, msg):
+            key = f"{m['id']}:{kind}"
+            if key not in notified:
+                notified.append(key)
+                send(msg)
+
+        for u, platform, _ in links:
+            if platform == "tiktok":
+                win = f"{window[0]:%d/%m %H:%M}-{window[1]:%H:%M}" if window else "time not readable"
+                once(f"tiktok:{u}", codes_alert,
+                     f"TikTok stream can't be checked automatically, watch it yourself: "
+                     f"{u.split('?')[0]}\nWindow {win} | posted {when} by {who}")
+        if known and not window:
+            once("notime", alert, f"Couldn't read a time in schedule post by {who} ({when}), "
+                                   f"so it's skipped:\n> {text[:300]}")
+        for u, platform, _ in links:
+            if platform is None:
+                once(f"unknown:{u}", alert, f"Link not supported in schedule post by {who} ({when}): {u}")
+    del notified[:-300]
 
 
 def active_streams(streams, now):
@@ -558,7 +616,12 @@ def stream_info(s):
             f"window {s['start']:%d/%m %H:%M}-{s['end']:%H:%M}")
 
 
-def record_found(code, s, kind):
+def record_found(code, s, kind, confirmed=False):
+    if confirmed:
+        queue = load_json(NEW_CODES_FILE, [])
+        queue.append({"code": code, "found_at": datetime.now(BKK).isoformat(),
+                      "source": f"{s['platform']} {s['id']}", "kind": kind})
+        save_json(NEW_CODES_FILE, queue)
     found = load_json(FOUND_FILE, [])
     found.append({"code": code, "stream": s["url"], "platform": s["platform"],
                   "kind": kind, "found_at": datetime.now(BKK).isoformat(),
@@ -661,7 +724,7 @@ def check_stream(s, st):
         if c not in guessed and c not in pin_codes and len(guessed) < MAX_GUESSES_PER_STREAM:
             guessed.append(c)
             record_found(c, s, "guess (streamer/mod chat)")
-            alert(f"Possible code on {tag} (typed by streamer/mod in chat, no label): `{c}`\n"
+            codes_alert(f"Possible code on {tag} (typed by streamer/mod in chat, no label, NOT auto-redeemed): `{c}`\n"
                   f"{stream_info(s)}\n{s['url']}")
 
     if img is None and not pin_codes:
@@ -670,7 +733,7 @@ def check_stream(s, st):
         log_check(rec)
         if not st.get("no_screen_alerted"):
             st["no_screen_alerted"] = True
-            alert(f"Fetcher: can't see the screen of {tag}: {status}. "
+            codes_alert(f"Can't see the screen of {tag}: {status}. "
                   f"Pins/chat are still checked. Watch the stream yourself for on-screen codes.\n"
                   f"{stream_info(s)}\n{s['url']}")
         monitor(f"**{tag}** {datetime.now(BKK):%H:%M}\n{stream_info(s)}\n"
@@ -684,10 +747,10 @@ def check_stream(s, st):
         code = pin_codes[0]
         st["found_code"], st["done"] = code, True
         src = code_source.get(code, "pinned message")
-        record_found(code, s, f"{src} (confirmed)")
+        record_found(code, s, f"{src} (confirmed)", confirmed=True)
         rec["decision"] = f"{src} code {code} (confirmed, stream done)"
         log_check(rec, img)
-        alert(f"Code found on {tag} ({src}, confirmed): `{code}`\n{stream_info(s)}\n{s['url']}")
+        codes_alert(f"Code found on {tag} ({src}, confirmed): `{code}`\n{stream_info(s)}\n{s['url']}")
         monitor(f"**{tag}** {datetime.now(BKK):%H:%M}\n{stream_info(s)}\n"
                 f"Pinned: {' / '.join(rec.get('pins', []))}\n"
                 f"Decision: {rec['decision']}", img, rec.get("image_file", "preview.jpg"))
@@ -707,7 +770,7 @@ def check_stream(s, st):
         log_check(rec)
         if st["same_count"] >= 3 and not st.get("stale_alerted"):
             st["stale_alerted"] = True
-            alert(f"Fetcher: preview image for {s['url']} hasn't changed in 3 checks "
+            codes_alert(f"Preview image for {s['url']} hasn't changed in 3 checks "
                   f"(custom thumbnail or stuck). Check the stream yourself.")
         return
     if not same_image:
@@ -733,18 +796,18 @@ def check_stream(s, st):
         if prev and read_matches(prev, [code], []):
             # Read the same in two scans in a row: confirmed
             st["done"] = True
-            record_found(code, s, "screen (2 scans)")
+            record_found(code, s, "screen (2 scans)", confirmed=True)
             decision = f"code {code} confirmed by 2 scans"
-            alert(f"Code found on {tag} (screen, confirmed by 2 scans): `{code}`\n{stream_info(s)}\n{s['url']}")
+            codes_alert(f"Code found on {tag} (screen, confirmed by 2 scans): `{code}`\n{stream_info(s)}\n{s['url']}")
         elif c >= QUICK_MIN_CONF:
             # Looks solid: re-check with fresh frames right now instead of waiting
             ok, notes = quick_confirm(s, code)
             rec["quick_confirm"] = notes
             if ok:
                 st["done"] = True
-                record_found(code, s, "screen (quick confirm)")
+                record_found(code, s, "screen (quick confirm)", confirmed=True)
                 decision = f"code {code} confirmed by quick re-reads ({'; '.join(notes)})"
-                alert(f"Code found on {tag} (screen, confirmed within a minute): `{code}`\n"
+                codes_alert(f"Code found on {tag} (screen, confirmed within a minute): `{code}`\n"
                       f"{stream_info(s)}\n{s['url']}")
             else:
                 st["candidate"] = code
@@ -768,7 +831,7 @@ def check_stream(s, st):
             alerted.append(tok)
             record_found(tok, s, "guess")
             decision = f"guess {tok}"
-            alert(f"Possible code on {tag} (no label, seen {streak[tok]} checks in a row): "
+            codes_alert(f"Possible code on {tag} (no label, seen {streak[tok]} checks in a row, NOT auto-redeemed): "
                   f"`{tok}`\n{stream_info(s)}\n{s['url']}")
 
     rec["decision"] = decision
@@ -789,11 +852,14 @@ def check_stream(s, st):
 def main():
     plan_only = "--plan" in sys.argv
     now = datetime.now(BKK)
-    streams = build_streams(fetch_schedule_messages())
+    messages = fetch_schedule_messages()
+    streams = build_streams(messages)
     state = load_json(STATE_FILE, {})
+    schedule_notices(messages, state, now)
     todo = [s for s in active_streams(streams, now) if not state.get(s["key"], {}).get("done")]
 
     if plan_only:
+        save_json(STATE_FILE, state)  # keeps the "already notified" list
         active = "true" if todo else "false"
         print(f"active={active} ({len(todo)} stream(s))")
         out = os.environ.get("GITHUB_OUTPUT")
@@ -810,7 +876,7 @@ def main():
 
     # forget streams that ended over a day ago
     cutoff = now - timedelta(days=1)
-    keep = {s["key"] for s in streams if s["end"] > cutoff}
+    keep = {s["key"] for s in streams if s["end"] > cutoff} | {"_notified"}
     state = {k: v for k, v in state.items() if k in keep}
     save_json(STATE_FILE, state)
 

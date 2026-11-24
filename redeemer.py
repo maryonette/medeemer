@@ -2,16 +2,19 @@
 TailsTopia code redeemer.
 
 Polls a Discord channel for new messages, treats every word in them as a
-candidate code, and redeems each one on https://tailstopia.online/redeem.
+candidate code, and redeems each one on https://tailstopia.online/redeem,
+on every account. Also redeems confirmed stream codes handed over by the fetcher
+(new_codes.json, downloaded by the workflow).
 
 Environment variables (set as GitHub Actions secrets or in a .env):
   DISCORD_AUTH        Value for the Authorization header when reading Discord.
                       Bot token:  "Bot <token>"
                       User token: "<token>"   (against Discord ToS - use a throwaway account)
   DISCORD_CHANNEL_ID  ID of the code channel (right-click channel -> Copy Channel ID)
-  SITE_COOKIE         Full Cookie header copied from tailstopia.online
-                      (DevTools -> Network -> any request -> Request Headers -> cookie)
-  ALERT_WEBHOOK       Optional. Discord webhook URL in your own server for results.
+  SITE_COOKIES        One account per line:  name|__Secure-authjs.session-token=<value>
+                      Codes are redeemed on each account, in this order.
+  SITE_COOKIE         Used only if SITE_COOKIES is empty: a single account called "main".
+  ALERT_WEBHOOK       Optional. Discord webhook for the redeem report channel.
 
 State is kept in state.json (last seen message ID, codes waiting, codes tried).
 
@@ -19,8 +22,10 @@ Anti-spam behavior:
   - First run only records the newest post. Old codes are never tried.
   - Posts older than MAX_AGE_HOURS are ignored (e.g. after the bot was down).
   - At most MAX_PER_RUN codes per run; the rest wait for the next run.
-  - Random 8-20 s gap between attempts.
+  - Random 8-20 s gap between every attempt (also between accounts).
   - Any reply it doesn't recognize stops the run (could be a rate-limit message).
+  - An account that is logged out / erroring is skipped for the rest of the run;
+    its codes stay queued for it.
 """
 
 import json
@@ -37,6 +42,7 @@ import requests
 SITE = "https://tailstopia.online"
 DISCORD_API = "https://discord.com/api/v10"
 STATE_FILE = Path(os.environ.get("STATE_FILE", "state.json"))
+STREAM_CODES_FILE = Path(os.environ.get("STREAM_CODES_FILE", "new_codes.json"))
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
@@ -69,11 +75,12 @@ def env(name, required=True):
 def load_state():
     if STATE_FILE.exists():
         return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    return {"last_message_id": None, "tried": [], "pending": []}
+    return {"last_message_id": None, "tried": {}, "pending": []}
 
 
 def save_state(state):
-    state["tried"] = state["tried"][-2000:]  # keep the file small
+    for name in state["tried"]:
+        state["tried"][name] = state["tried"][name][-2000:]  # keep the file small
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
@@ -131,11 +138,25 @@ def extract_codes(text):
 
 # ---------------------------------------------------------------- Site
 
-def make_site_session():
+def load_accounts():
+    """[(name, cookie)] from SITE_COOKIES (name|cookie per line), else SITE_COOKIE as 'main'."""
+    accounts = []
+    for line in env("SITE_COOKIES", required=False).splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, cookie = line.split("|", 1) if "|" in line else (f"account{len(accounts) + 1}", line)
+        accounts.append((name.strip(), cookie.strip()))
+    if not accounts:
+        accounts = [("main", env("SITE_COOKIE"))]
+    return accounts
+
+
+def make_site_session(cookie):
     s = requests.Session()
     s.headers.update({
         "User-Agent": USER_AGENT,
-        "Cookie": env("SITE_COOKIE"),
+        "Cookie": cookie,
         "Origin": SITE,
         "Referer": f"{SITE}/redeem",
     })
@@ -210,24 +231,45 @@ def age_hours(iso_ts):
 def main():
     state = load_state()
     state.setdefault("pending", [])
-    first_run = state["last_message_id"] is None
+    accounts = load_accounts()
+    names = [n for n, _ in accounts]
 
-    # 1. Read new posts and queue their codes
+    # Old single-account state: its tried list belongs to the first account
+    if isinstance(state.get("tried"), list):
+        state["tried"] = {names[0]: state["tried"]}
+    for n in names:
+        state["tried"].setdefault(n, [])
+    for item in state["pending"]:
+        item.setdefault("done", {})
+        item.setdefault("source", "discord")
+
+    def tried_everywhere(code):
+        return all(code in state["tried"][n] for n in names)
+
+    queued = {p["code"] for p in state["pending"]}
+
+    # 1. Read new posts in the Discord code channel
+    first_run = state["last_message_id"] is None
     messages = fetch_new_messages(state)
     if messages:
         state["last_message_id"] = messages[-1]["id"]
     if first_run:
-        save_state(state)
         alert("TailsTopia redeemer started. Watching for new codes from now on (old posts skipped).")
-        return
+    else:
+        for m in messages:
+            if age_hours(m["timestamp"]) > MAX_AGE_HOURS:
+                continue
+            for c in extract_codes(m.get("content", "")):
+                if not tried_everywhere(c) and c not in queued:
+                    state["pending"].append({"code": c, "posted": m["timestamp"], "source": "discord", "done": {}})
+                    queued.add(c)
 
-    queued = {p["code"] for p in state["pending"]}
-    for m in messages:
-        if age_hours(m["timestamp"]) > MAX_AGE_HOURS:
-            continue
-        for c in extract_codes(m.get("content", "")):
-            if c not in state["tried"] and c not in queued:
-                state["pending"].append({"code": c, "posted": m["timestamp"]})
+    # 2. Confirmed stream codes from the fetcher
+    if STREAM_CODES_FILE.exists():
+        for f in json.loads(STREAM_CODES_FILE.read_text(encoding="utf-8")):
+            c = f["code"]
+            if not tried_everywhere(c) and c not in queued:
+                state["pending"].append({"code": c, "posted": f["found_at"], "source": f.get("source", "stream"), "done": {}})
                 queued.add(c)
 
     # Drop queued codes that have gotten too old
@@ -237,43 +279,68 @@ def main():
         save_state(state)
         return
 
-    # 2. Redeem a few, slowly
-    s = make_site_session()
-    action_id = find_action_id(s)
+    # 3. Redeem a few codes, on each account, slowly
+    sessions = {n: make_site_session(c) for n, c in accounts}
+    action_id = find_action_id(sessions[names[0]])
     if not action_id:
         save_state(state)
-        alert("Could not find the redeemCode action ID. Site changed or login expired.")
+        alert("Could not find the redeemCode action ID. Site changed or the first account's login expired.")
         sys.exit(1)
 
+    broken = {}       # account -> reason; skipped for the rest of this run
     results = []
-    batch = state["pending"][:MAX_PER_RUN]
-    for n, item in enumerate(batch):
-        if n:
-            time.sleep(random.uniform(*GAP_SECONDS))
+    attempts = 0
+    for item in list(state["pending"][:MAX_PER_RUN]):
         code = item["code"]
-        status, detail = redeem(s, action_id, code)
-        print(f"{code}: {status} {detail}")
+        parts = []
+        for n in names:
+            if n in item["done"] or n in broken:
+                continue
+            if code in state["tried"][n]:
+                item["done"][n] = "tried before"
+                continue
+            if attempts:
+                time.sleep(random.uniform(*GAP_SECONDS))
+            attempts += 1
+            status, detail = redeem(sessions[n], action_id, code)
+            print(f"{code} [{n}]: {status} {detail}")
 
-        if status in ("error", "unknown", "not_logged_in"):
-            # Leave this code queued and stop - don't keep hitting the site
-            save_state(state)
-            if results:
-                alert("TailsTopia redeem results:\n" + "\n".join(results))
-            hint = {
-                "not_logged_in": "Site says NOT LOGGED IN. Update the SITE_COOKIE secret: "
-                                 "__Secure-authjs.session-token=<value>. Redeem this code by hand meanwhile.",
-                "error": "Session cookie may have expired.",
-            }.get(status, "Unrecognized reply, maybe a rate limit.")
-            alert(f"Stopped at `{code}`: {detail}\n{hint}")
-            sys.exit(1)
+            if status == "unknown":
+                # Could be a rate limit: stop everything, keep the code queued
+                save_state(state)
+                report(results + ([f"`{code}` ({item['source']}): " + ", ".join(parts)] if parts else []), state)
+                alert(f"Stopped at `{code}` on account `{n}`: {detail}\nUnrecognized reply, maybe a rate limit.")
+                sys.exit(1)
+            if status in ("error", "not_logged_in"):
+                broken[n] = status
+                hint = ("NOT LOGGED IN. Update this account's line in SITE_COOKIES "
+                        f"({n}|__Secure-authjs.session-token=<value>).") if status == "not_logged_in" \
+                    else f"Request failed ({detail}). Session cookie may have expired."
+                alert(f"Account `{n}`: {hint} Its codes stay queued; redeem `{code}` by hand meanwhile.")
+                parts.append(f"{n}: {status}")
+                continue
 
-        state["pending"].remove(item)
-        state["tried"].append(code)
-        results.append(f"`{code}`: {status}" + (f" - {detail}" if status == "success" else ""))
+            item["done"][n] = status
+            state["tried"][n].append(code)
+            parts.append(f"{n}: {status}" + (f" ({detail})" if status == "success" else ""))
+
+        if all(n in item["done"] for n in names):
+            state["pending"].remove(item)
+        if parts:
+            results.append(f"`{code}` ({item['source']}): " + ", ".join(parts))
 
     save_state(state)
+    report(results, state)
+    if len(broken) == len(names):
+        sys.exit(1)
+
+
+def report(results, state):
+    if not results:
+        return
     left = len(state["pending"])
-    alert("TailsTopia redeem results:\n" + "\n".join(results) + (f"\n({left} more queued for next run)" if left else ""))
+    alert("TailsTopia redeem results:\n" + "\n".join(results)
+          + (f"\n({left} code(s) still queued)" if left else ""))
 
 
 if __name__ == "__main__":
