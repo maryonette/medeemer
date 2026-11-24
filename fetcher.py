@@ -126,6 +126,11 @@ def codes_alert(text):
     _post(text, "CODES_WEBHOOK", "ALERT_WEBHOOK")
 
 
+def codes_line(icon, what, tag, how):
+    """Confirmed-codes channel format:  🎁 CODE · twitch name (how) · 22:31"""
+    codes_alert(f"{icon} {what} · {tag} ({how}) · {datetime.now(BKK):%H:%M}")
+
+
 def monitor(text, image_bytes=None, filename="preview.jpg"):
     """Post to the monitor channel, with the preview image attached if given."""
     hook = env("MONITOR_WEBHOOK", required=False)
@@ -302,9 +307,9 @@ def schedule_notices(messages, state, now):
         for u, platform, _ in links:
             if platform == "tiktok":
                 win = f"{window[0]:%d/%m %H:%M}-{window[1]:%H:%M}" if window else "time not readable"
+                handle = (re.search(r"tiktok\.com/(@[\w.\-]+)", u) or [None, "?"])[1]
                 once(f"tiktok:{u}", codes_alert,
-                     f"TikTok stream can't be checked automatically, watch it yourself: "
-                     f"{u.split('?')[0]}\nWindow {win} | posted {when} by {who}")
+                     f"👀 TikTok {handle} · can't check automatically, watch it yourself · {win}")
         if known and not window:
             once("notime", alert, f"Couldn't read a time in schedule post by {who} ({when}), "
                                    f"so it's skipped:\n> {text[:300]}")
@@ -679,7 +684,7 @@ def check_stream(s, st):
             return
         st["video_id"] = vid
         s = dict(s, id=vid)  # the rest works on the video
-        tag = f"youtube {rec['id']} ({vid})"
+        tag = f"youtube {rec['id']}"
 
     img, status = get_image(s)
     rec["status"] = status
@@ -724,8 +729,7 @@ def check_stream(s, st):
         if c not in guessed and c not in pin_codes and len(guessed) < MAX_GUESSES_PER_STREAM:
             guessed.append(c)
             record_found(c, s, "guess (streamer/mod chat)")
-            codes_alert(f"Possible code on {tag} (typed by streamer/mod in chat, no label, NOT auto-redeemed): `{c}`\n"
-                  f"{stream_info(s)}\n{s['url']}")
+            codes_line("❓", c, tag, "streamer/mod chat, unconfirmed, not redeemed")
 
     if img is None and not pin_codes:
         # Can't see the screen (custom thumbnail and frame grab failed) and nothing in pins/chat
@@ -733,9 +737,7 @@ def check_stream(s, st):
         log_check(rec)
         if not st.get("no_screen_alerted"):
             st["no_screen_alerted"] = True
-            codes_alert(f"Can't see the screen of {tag}: {status}. "
-                  f"Pins/chat are still checked. Watch the stream yourself for on-screen codes.\n"
-                  f"{stream_info(s)}\n{s['url']}")
+            codes_line("👀", "can't see screen, watch it yourself", tag, "pins and chat still checked")
         monitor(f"**{tag}** {datetime.now(BKK):%H:%M}\n{stream_info(s)}\n"
                 f"Pinned: {' / '.join(rec.get('pins', [])) or '-'}\n"
                 f"Screen: {status}\nDecision: nothing")
@@ -750,7 +752,7 @@ def check_stream(s, st):
         record_found(code, s, f"{src} (confirmed)", confirmed=True)
         rec["decision"] = f"{src} code {code} (confirmed, stream done)"
         log_check(rec, img)
-        codes_alert(f"Code found on {tag} ({src}, confirmed): `{code}`\n{stream_info(s)}\n{s['url']}")
+        codes_line("🎁", code, tag, f"{'pinned' if src == 'pinned message' else src}, confirmed")
         monitor(f"**{tag}** {datetime.now(BKK):%H:%M}\n{stream_info(s)}\n"
                 f"Pinned: {' / '.join(rec.get('pins', []))}\n"
                 f"Decision: {rec['decision']}", img, rec.get("image_file", "preview.jpg"))
@@ -770,8 +772,7 @@ def check_stream(s, st):
         log_check(rec)
         if st["same_count"] >= 3 and not st.get("stale_alerted"):
             st["stale_alerted"] = True
-            codes_alert(f"Preview image for {s['url']} hasn't changed in 3 checks "
-                  f"(custom thumbnail or stuck). Check the stream yourself.")
+            codes_line("👀", "screen image stuck, watch it yourself", tag, "same image 3 checks")
         return
     if not same_image:
         st["last_hash"], st["same_count"] = digest, 0
@@ -798,7 +799,7 @@ def check_stream(s, st):
             st["done"] = True
             record_found(code, s, "screen (2 scans)", confirmed=True)
             decision = f"code {code} confirmed by 2 scans"
-            codes_alert(f"Code found on {tag} (screen, confirmed by 2 scans): `{code}`\n{stream_info(s)}\n{s['url']}")
+            codes_line("🎁", code, tag, "screen, confirmed by 2 scans")
         elif c >= QUICK_MIN_CONF:
             # Looks solid: re-check with fresh frames right now instead of waiting
             ok, notes = quick_confirm(s, code)
@@ -807,8 +808,7 @@ def check_stream(s, st):
                 st["done"] = True
                 record_found(code, s, "screen (quick confirm)", confirmed=True)
                 decision = f"code {code} confirmed by quick re-reads ({'; '.join(notes)})"
-                codes_alert(f"Code found on {tag} (screen, confirmed within a minute): `{code}`\n"
-                      f"{stream_info(s)}\n{s['url']}")
+                codes_line("🎁", code, tag, "screen, confirmed")
             else:
                 st["candidate"] = code
                 decision = f"candidate {code}, quick confirm failed ({'; '.join(notes)}); waiting for next scan"
@@ -831,8 +831,7 @@ def check_stream(s, st):
             alerted.append(tok)
             record_found(tok, s, "guess")
             decision = f"guess {tok}"
-            codes_alert(f"Possible code on {tag} (no label, seen {streak[tok]} checks in a row, NOT auto-redeemed): "
-                  f"`{tok}`\n{stream_info(s)}\n{s['url']}")
+            codes_line("❓", tok, tag, f"screen, no label, seen {streak[tok]}x, not redeemed")
 
     rec["decision"] = decision
     rec["token_streak"] = st.get("token_streak", {})

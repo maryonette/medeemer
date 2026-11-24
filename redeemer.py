@@ -308,7 +308,7 @@ def main():
             if status == "unknown":
                 # Could be a rate limit: stop everything, keep the code queued
                 save_state(state)
-                report(results + ([f"`{code}` ({item['source']}): " + ", ".join(parts)] if parts else []), state)
+                report(results + ([format_result(code, item["source"], parts)] if parts else []), state)
                 alert(f"Stopped at `{code}` on account `{n}`: {detail}\nUnrecognized reply, maybe a rate limit.")
                 sys.exit(1)
             if status in ("error", "not_logged_in"):
@@ -317,17 +317,17 @@ def main():
                         f"({n}|__Secure-authjs.session-token=<value>).") if status == "not_logged_in" \
                     else f"Request failed ({detail}). Session cookie may have expired."
                 alert(f"Account `{n}`: {hint} Its codes stay queued; redeem `{code}` by hand meanwhile.")
-                parts.append(f"{n}: {status}")
+                parts.append((n, status, detail))
                 continue
 
             item["done"][n] = status
             state["tried"][n].append(code)
-            parts.append(f"{n}: {status}" + (f" ({detail})" if status == "success" else ""))
+            parts.append((n, status, detail))
 
         if all(n in item["done"] for n in names):
             state["pending"].remove(item)
         if parts:
-            results.append(f"`{code}` ({item['source']}): " + ", ".join(parts))
+            results.append(format_result(code, item["source"], parts))
 
     save_state(state)
     report(results, state)
@@ -335,12 +335,34 @@ def main():
         sys.exit(1)
 
 
+MARKS = {
+    "success": "✅", "already_used": "⚪", "expired": "⏰", "invalid": "❌",
+    "not_logged_in": "⚠️", "error": "⚠️",
+}
+NOTES = {
+    "already_used": "already used", "expired": "expired", "invalid": "invalid",
+    "not_logged_in": "not logged in", "error": "error",
+}
+
+
+def format_result(code, source, parts):
+    """Two lines per code:
+         **R9F8BQ22** · twitch jiyuina
+         ✅ main  ✅ Pippy  ⚪ alt2 (already used)"""
+    marks = []
+    for name, status, detail in parts:
+        note = NOTES.get(status, "")
+        if status == "success" and "delivery" in detail:  # reward not delivered: say so
+            note = detail.split(" Raw:")[0]
+        marks.append(f"{MARKS.get(status, '❔')} {name}" + (f" ({note})" if note else ""))
+    return f"**{code}** · {source}\n" + "  ".join(marks)
+
+
 def report(results, state):
     if not results:
         return
     left = len(state["pending"])
-    alert("TailsTopia redeem results:\n" + "\n".join(results)
-          + (f"\n({left} code(s) still queued)" if left else ""))
+    alert("\n\n".join(results) + (f"\n\n{left} code(s) still queued" if left else ""))
 
 
 if __name__ == "__main__":
