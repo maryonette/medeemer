@@ -24,8 +24,10 @@ Anti-spam behavior:
   - At most MAX_PER_RUN codes per run; the rest wait for the next run.
   - Random 8-20 s gap between every attempt (also between accounts).
   - Any reply it doesn't recognize stops the run (could be a rate-limit message).
-  - An account that is logged out / erroring is skipped for the rest of the run;
-    its codes stay queued for it.
+  - A logged-out account: codes are skipped for it (not queued). One alert when it
+    logs out, one when it works again. It gets one test attempt per run with codes.
+  - An account with a request error is skipped for the rest of the run; its codes
+    stay queued and are retried next run.
 """
 
 import json
@@ -239,6 +241,7 @@ def main():
         state["tried"] = {names[0]: state["tried"]}
     for n in names:
         state["tried"].setdefault(n, [])
+    state.setdefault("logged_out", [])
     for item in state["pending"]:
         item.setdefault("done", {})
         item.setdefault("source", "discord")
@@ -294,6 +297,10 @@ def main():
         code = item["code"]
         parts = []
         for n in names:
+            if broken.get(n) == "not_logged_in":
+                item["done"][n] = "skipped (not logged in)"  # not queued for later
+                parts.append((n, "not_logged_in", ""))
+                continue
             if n in item["done"] or n in broken:
                 continue
             if code in state["tried"][n]:
@@ -311,14 +318,24 @@ def main():
                 report(results + ([format_result(code, item["source"], parts)] if parts else []), state)
                 alert(f"Stopped at `{code}` on account `{n}`: {detail}\nUnrecognized reply, maybe a rate limit.")
                 sys.exit(1)
-            if status in ("error", "not_logged_in"):
+            if status == "not_logged_in":
+                # Not queued for this account: the code is skipped for it, not retried later
                 broken[n] = status
-                hint = ("NOT LOGGED IN. Update this account's line in SITE_COOKIES "
-                        f"({n}|__Secure-authjs.session-token=<value>).") if status == "not_logged_in" \
-                    else f"Request failed ({detail}). Session cookie may have expired."
-                alert(f"Account `{n}`: {hint} Its codes stay queued; redeem `{code}` by hand meanwhile.")
+                item["done"][n] = "skipped (not logged in)"
+                parts.append((n, status, detail))
+                if n not in state["logged_out"]:  # alert once, until it works again
+                    state["logged_out"].append(n)
+                    alert(f"⚠️ Account `{n}` is NOT LOGGED IN. Codes are skipped for it until you update its "
+                          f"line in SITE_COOKIES ({n}|__Secure-authjs.session-token=<value>).")
+                continue
+            if status == "error":
+                broken[n] = status
+                alert(f"⚠️ Account `{n}`: request failed ({detail}). Its codes stay queued and are retried next run.")
                 parts.append((n, status, detail))
                 continue
+            if n in state["logged_out"]:
+                state["logged_out"].remove(n)
+                alert(f"✅ Account `{n}` is logged in again.")
 
             item["done"][n] = status
             state["tried"][n].append(code)
