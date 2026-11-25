@@ -75,6 +75,13 @@ STOPWORDS = {
     "LEVEL", "SUBSCRIBE", "FOLLOW", "DONATE", "TWITCH", "YOUTUBE", "TIKTOK", "CHAT",
     "ONLINE", "OFFLINE", "PLAYER", "PARTY", "BOSS", "STAGE", "ROUND", "READY", "START",
 }
+# Stream overlay words (counters etc.). A word containing one is never a code,
+# even with a stray misread letter ("WDEATH" from "DEATH : 3").
+OVERLAY_WORDS = {
+    "DEATH", "DEATHS", "KILL", "KILLS", "WINS", "LOSE", "LOSS", "TIMER", "COUNT", "SCORE",
+    "ROUND", "WAVE", "STAGE", "LEVEL", "FOLLOW", "DONATE", "GOAL",
+}
+COUNTER_RE = re.compile(r"([A-Za-z]{3,})\s*[:：]\s*\d+")   # "DEATH : 3", "Kill: 12"
 
 # "<label> : CODE". Label = Thai "code" (OCR often misreads it, e.g. "เคด"),
 # English "code", or "tailstopia". Any short Thai word before a colon counts too.
@@ -618,6 +625,17 @@ def ocr(image_bytes):
             labeled.append(tok)
             raw.setdefault("big_text", []).append(tok)
 
+    # Not codes: overlay words and counters ("DEATH : 3"), including misreads of them
+    counters = {m.group(1).upper() for t, _, _ in words for m in COUNTER_RE.finditer(t)}
+    raw["counters"] = sorted(counters)
+
+    def overlay(tok):
+        return (any(w in tok for w in OVERLAY_WORDS)
+                or any(c in tok or edit_distance(tok, c) <= 1 for c in counters))
+    labeled = [c for c in labeled if not overlay(c)]
+    tokens = {t for t in tokens if not overlay(t)}
+    raw["tess_labeled"] = [c for c in tess_labeled if not overlay(c)]
+
     # drop partial reads that are inside a longer read ("NXD343" inside "JWNXD343")
     tokens = {t for t in tokens if not any(t != o and t in o for o in tokens)}
     labeled = [c for c in labeled if not any(c != o and c in o for o in labeled)]
@@ -675,6 +693,12 @@ def quick_confirm(s, code):
         else:
             notes.append(f"frame {i + 1}: not seen")
     return (fresh > 0 and agree >= 1), notes
+
+
+def weak_label(code, raw):
+    """True if the code only counts as labeled because it's big, has no digits and no
+    real label (โค้ด:/code:/tailstopia:) was read next to it."""
+    return code.isalpha() and code not in raw.get("tess_labeled", [])
 
 
 def send_to_verify(code, s, st, how):
@@ -836,7 +860,10 @@ def check_stream(s, st):
         code = labeled[0]
         c = conf.get(code, 0.5)
         prev = st.get("candidate")
-        if prev and read_matches(prev, [code], []):
+        if prev and read_matches(prev, [code], []) and weak_label(code, raw):
+            if send_to_verify(code, s, st, "screen, big text, no label"):
+                decision = f"{code} seen 2 scans but no label: sent to verify by redeeming"
+        elif prev and read_matches(prev, [code], []):
             # Read the same in two scans in a row: confirmed
             st["done"] = True
             record_found(code, s, "screen (2 scans)", confirmed=True)
@@ -846,7 +873,13 @@ def check_stream(s, st):
             # Looks solid: re-check with fresh frames right now instead of waiting
             ok, notes = quick_confirm(s, code)
             rec["quick_confirm"] = notes
-            if ok:
+            if ok and weak_label(code, raw):
+                # Big all-letter text with no label: could be an overlay word. Test it once.
+                if send_to_verify(code, s, st, "screen, big text, no label"):
+                    decision = f"{code} steady on screen but no label: sent to verify by redeeming"
+                else:
+                    decision = f"{code} already sent to verify or rejected"
+            elif ok:
                 st["done"] = True
                 record_found(code, s, "screen (quick confirm)", confirmed=True)
                 decision = f"code {code} confirmed by quick re-reads ({'; '.join(notes)})"
