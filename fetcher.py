@@ -527,7 +527,8 @@ def masks(img):
     yield "gray", ImageOps.autocontrast(rgb.convert("L"))
 
 
-BIG_TEXT = 0.035   # code-like words taller than this share of the image count as labeled
+BIG_TEXT = 0.035          # letters+digits words taller than this share of the image count as labeled
+BIG_TEXT_LETTERS = 0.06   # all-letter words (e.g. NDYZLSHM) need to be this big; UI text is ~2-3%
 _RAPID = None
 
 
@@ -608,9 +609,11 @@ def ocr(image_bytes):
         if best not in labeled:
             labeled.append(best)
 
-    # 4. Big code-like text (letters + digits, 6-16 long, large on screen) counts as labeled
+    # 4. Big text counts as labeled: letters+digits at BIG_TEXT, all letters at BIG_TEXT_LETTERS
     for tok, h in heights.items():
-        if h / img.height >= BIG_TEXT and 6 <= len(tok) <= 16 and is_code_like(tok) and tok not in labeled:
+        share = h / img.height
+        big = (share >= BIG_TEXT and is_code_like(tok)) or (share >= BIG_TEXT_LETTERS and tok.isalpha())
+        if big and 6 <= len(tok) <= 16 and tok not in labeled:
             labeled.append(tok)
             raw.setdefault("big_text", []).append(tok)
 
