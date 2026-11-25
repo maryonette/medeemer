@@ -17,6 +17,7 @@ Environment variables (set as GitHub Actions secrets or in a .env):
   ALERT_WEBHOOK       Optional. Discord webhook for the redeem report channel.
   IGNORE_USERS        Optional. Posts in the code channel from these Discord users are
                       skipped. Comma-separated usernames, display names or user IDs.
+                      Webhook posts are always skipped.
   FRIENDS_WEBHOOK     Optional. Friend group channel: each code that worked on at least
                       one account (success or already used) is posted there once.
 
@@ -129,7 +130,10 @@ def fetch_new_messages(state):
 
 
 def is_ignored(message):
-    """True if the post's author is on the IGNORE_USERS list (username, display name or ID)."""
+    """True for webhook posts (never read), or if the post's author is on the
+    IGNORE_USERS list (username, display name or ID)."""
+    if message.get("webhook_id"):
+        return True
     ignore = {x.strip().lower() for x in env("IGNORE_USERS", required=False).split(",") if x.strip()}
     if not ignore:
         return False
