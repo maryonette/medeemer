@@ -15,6 +15,8 @@ Environment variables (set as GitHub Actions secrets or in a .env):
                       Codes are redeemed on each account, in this order.
   SITE_COOKIE         Used only if SITE_COOKIES is empty: a single account called "main".
   ALERT_WEBHOOK       Optional. Discord webhook for the redeem report channel.
+  IGNORE_USERS        Optional. Posts in the code channel from these Discord users are
+                      skipped. Comma-separated usernames, display names or user IDs.
   FRIENDS_WEBHOOK     Optional. Friend group channel: each code that worked on at least
                       one account (success or already used) is posted there once.
 
@@ -124,6 +126,16 @@ def fetch_new_messages(state):
     r.raise_for_status()
     messages = r.json()
     return sorted(messages, key=lambda m: int(m["id"]))
+
+
+def is_ignored(message):
+    """True if the post's author is on the IGNORE_USERS list (username, display name or ID)."""
+    ignore = {x.strip().lower() for x in env("IGNORE_USERS", required=False).split(",") if x.strip()}
+    if not ignore:
+        return False
+    a = message.get("author") or {}
+    names = {str(a.get(k, "")).lower() for k in ("id", "username", "global_name")}
+    return bool(ignore & names)
 
 
 def extract_codes(text):
@@ -263,7 +275,7 @@ def main():
         alert("TailsTopia redeemer started. Watching for new codes from now on (old posts skipped).")
     else:
         for m in messages:
-            if age_hours(m["timestamp"]) > MAX_AGE_HOURS:
+            if age_hours(m["timestamp"]) > MAX_AGE_HOURS or is_ignored(m):
                 continue
             for c in extract_codes(m.get("content", "")):
                 if not tried_everywhere(c) and c not in queued:

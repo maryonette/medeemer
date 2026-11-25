@@ -136,6 +136,7 @@ jobs:
           SITE_COOKIE: ${{ secrets.SITE_COOKIE }}
           ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
           FRIENDS_WEBHOOK: ${{ secrets.FRIENDS_WEBHOOK }}
+          IGNORE_USERS: ${{ secrets.IGNORE_USERS }}
         run: python redeemer.py
 
       # Save state even if the run failed, so progress isn't lost
