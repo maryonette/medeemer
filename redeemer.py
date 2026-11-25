@@ -64,11 +64,19 @@ MESSAGES = {
     "คุณใช้โค้ดนี้ไปแล้ว": "already_used",
     "โค้ดนี้หมดอายุแล้ว": "expired",
     "กรุณากรอกโค้ดให้ถูกต้อง": "invalid",
+    "โค้ดไม่ถูกต้องหรือถูกปิดใช้งาน": "invalid",   # invalid or disabled
     "กรุณาเข้าสู่ระบบก่อน": "not_logged_in",
 }
 
 # A candidate code: letters/digits plus a few safe symbols, 4-64 chars.
 # Thai letters are allowed since some past codes were in Thai.
+# Common words that are never codes (lowercase)
+NOT_CODES = {
+    "tiktok", "twitch", "youtube", "live", "code", "codes", "link", "watch", "stream",
+    "possible", "confirmed", "screen", "pinned", "chat", "discord", "redeem",
+    "โค้ด", "โค๊ด", "ไลฟ์", "สตรีม",
+}
+
 CODE_RE = re.compile(r"^[0-9A-Za-z฀-๿_\-]{4,64}$")
 
 
@@ -151,7 +159,7 @@ def extract_codes(text):
     codes = []
     for w in words:
         w = w.strip(".:!()[]{}\"'")
-        if CODE_RE.match(w) and w not in codes:
+        if CODE_RE.match(w) and w.lower() not in NOT_CODES and w not in codes:
             codes.append(w)
     return codes
 
@@ -261,6 +269,12 @@ def main():
         state["tried"].setdefault(n, [])
     state.setdefault("logged_out", [])
     state.setdefault("friends_sent", [])
+    state["pending"] = [p for p in state["pending"] if p["code"].lower() not in NOT_CODES]
+    if not state.get("cleanup_v1"):
+        # One-time: drop words picked up from the bot's own notes before webhook posts
+        # were skipped (plain lowercase English, no digits, e.g. "check", "yourself")
+        state["pending"] = [p for p in state["pending"] if not re.fullmatch(r"[a-z]+", p["code"])]
+        state["cleanup_v1"] = True
     for item in state["pending"]:
         item.setdefault("done", {})
         item.setdefault("source", "discord")
