@@ -18,8 +18,9 @@ Environment variables (set as GitHub Actions secrets or in a .env):
   IGNORE_USERS        Optional. Posts in the code channel from these Discord users are
                       skipped. Comma-separated usernames, display names or user IDs.
                       Webhook posts are always skipped.
-  FRIENDS_WEBHOOK     Optional. Friend group channel: each code that worked on at least
-                      one account (success or already used) is posted there once.
+  FRIENDS_WEBHOOK     Optional. Friend group channel: each STREAM code that worked on at
+                      least one account (success or already used) is posted there once.
+                      Codes from the Discord code channel are not reposted.
 
 State is kept in state.json (last seen message ID, codes waiting, codes tried).
 
@@ -390,6 +391,8 @@ def share_with_friends(item, state):
     """Post a code to the friend group once it's known to work:
     success or 'already used' on at least one account. Never expired/invalid ones."""
     code = item["code"]
+    if item.get("source", "discord") == "discord":
+        return  # codes from the Discord code channel aren't reposted; stream codes only
     if code in state["friends_sent"]:
         return
     if not any(v in ("success", "already_used") for v in item["done"].values()):
