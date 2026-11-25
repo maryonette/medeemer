@@ -42,6 +42,7 @@ jobs:
           ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
           MONITOR_WEBHOOK: ${{ secrets.MONITOR_WEBHOOK }}
           CODES_WEBHOOK: ${{ secrets.CODES_WEBHOOK }}
+          FRIENDS_WEBHOOK: ${{ secrets.FRIENDS_WEBHOOK }}
         run: python fetcher.py --plan
 
       # Heavy part only runs while a stream is on
@@ -67,6 +68,7 @@ jobs:
           ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
           MONITOR_WEBHOOK: ${{ secrets.MONITOR_WEBHOOK }}
           CODES_WEBHOOK: ${{ secrets.CODES_WEBHOOK }}
+          FRIENDS_WEBHOOK: ${{ secrets.FRIENDS_WEBHOOK }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
         run: python fetcher.py
 
@@ -133,6 +135,7 @@ jobs:
           SITE_COOKIES: ${{ secrets.SITE_COOKIES }}
           SITE_COOKIE: ${{ secrets.SITE_COOKIE }}
           ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
+          FRIENDS_WEBHOOK: ${{ secrets.FRIENDS_WEBHOOK }}
         run: python redeemer.py
 
       # Save state even if the run failed, so progress isn't lost

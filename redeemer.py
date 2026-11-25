@@ -15,6 +15,8 @@ Environment variables (set as GitHub Actions secrets or in a .env):
                       Codes are redeemed on each account, in this order.
   SITE_COOKIE         Used only if SITE_COOKIES is empty: a single account called "main".
   ALERT_WEBHOOK       Optional. Discord webhook for the redeem report channel.
+  FRIENDS_WEBHOOK     Optional. Friend group channel: each code that worked on at least
+                      one account (success or already used) is posted there once.
 
 State is kept in state.json (last seen message ID, codes waiting, codes tried).
 
@@ -86,9 +88,9 @@ def save_state(state):
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
-def alert(text):
+def alert(text, hook_env="ALERT_WEBHOOK"):
     print(text)
-    hook = env("ALERT_WEBHOOK", required=False)
+    hook = env(hook_env, required=False)
     if hook:
         try:
             r = requests.post(hook, json={"content": text[:1900]}, timeout=15)
@@ -242,6 +244,7 @@ def main():
     for n in names:
         state["tried"].setdefault(n, [])
     state.setdefault("logged_out", [])
+    state.setdefault("friends_sent", [])
     for item in state["pending"]:
         item.setdefault("done", {})
         item.setdefault("source", "discord")
@@ -341,6 +344,7 @@ def main():
             state["tried"][n].append(code)
             parts.append((n, status, detail))
 
+        share_with_friends(item, state)
         if all(n in item["done"] for n in names):
             state["pending"].remove(item)
         if parts:
@@ -350,6 +354,31 @@ def main():
     report(results, state)
     if len(broken) == len(names):
         sys.exit(1)
+
+
+def share_with_friends(item, state):
+    """Post a code to the friend group once it's known to work:
+    success or 'already used' on at least one account. Never expired/invalid ones."""
+    code = item["code"]
+    if code in state["friends_sent"]:
+        return
+    if not any(v in ("success", "already_used") for v in item["done"].values()):
+        return
+    state["friends_sent"] = (state["friends_sent"] + [code])[-500:]
+    src = item.get("source", "discord")
+    where = "Discord" if src == "discord" else (
+        f"{src.split(' ', 1)[1]} ({src.split(' ', 1)[0].capitalize()})" if " " in src else src)
+    # Message text = the code only, so "Copy Text" copies just the code.
+    # Where it came from goes in a small embed underneath (not copied).
+    print(f"friends: {code} · {where}")
+    hook = env("FRIENDS_WEBHOOK", required=False)
+    if hook:
+        try:
+            requests.post(hook, json={"content": code,
+                                      "embeds": [{"description": where, "color": 0xF5A623}]},
+                          timeout=15)
+        except requests.RequestException as e:
+            print(f"Friends post failed: {e}")
 
 
 MARKS = {

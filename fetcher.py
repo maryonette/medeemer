@@ -18,6 +18,8 @@ Environment variables:
   MONITOR_WEBHOOK              Discord webhook for the monitor channel: every check (preview
                                image + what was read), warnings and errors.
   ALERT_WEBHOOK                Fallback for the two above (the redeem report channel)
+  FRIENDS_WEBHOOK              Friend group channel: TikTok lives get a "someone watch it" note
+                               (codes are posted there by the redeemer once they work)
 
 Confirmed codes are also written to new_codes.json, which the workflow hands to the
 redeemer job (it redeems them on every account).
@@ -308,8 +310,13 @@ def schedule_notices(messages, state, now):
             if platform == "tiktok":
                 win = f"{window[0]:%d/%m %H:%M}-{window[1]:%H:%M}" if window else "time not readable"
                 handle = (re.search(r"tiktok\.com/(@[\w.\-]+)", u) or [None, "?"])[1]
-                once(f"tiktok:{u}", codes_alert,
-                     f"👀 TikTok {handle} · can't check automatically, watch it yourself · {win}")
+                def tiktok_notice(_msg, handle=handle, win=win):
+                    codes_alert(f"👀 TikTok {handle} · can't check automatically, watch it yourself · {win}")
+                    # <link> keeps it clickable/copyable without Discord's big preview box
+                    _post(f"TikTok live: {handle} · {win} · วอนขอแอดมินเนตทำงานที\n"
+                          f"<https://www.tiktok.com/{handle}/live>",
+                          "FRIENDS_WEBHOOK")
+                once(f"tiktok:{u}", tiktok_notice, "")
         if known and not window:
             once("notime", alert, f"Couldn't read a time in schedule post by {who} ({when}), "
                                    f"so it's skipped:\n> {text[:300]}")
