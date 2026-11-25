@@ -32,6 +32,14 @@ jobs:
           key: fetch-state-${{ github.run_id }}
           restore-keys: fetch-state-
 
+      # Redeemer's memory (read only): tells the fetcher which codes it sent to
+      # verify turned out real, so it can stop checking that stream
+      - uses: actions/cache/restore@v4
+        with:
+          path: state.json
+          key: redeem-state-${{ github.run_id }}
+          restore-keys: redeem-state-
+
       # Cheap check: is any scheduled stream in its time window right now?
       # Also sends one-time notices (TikTok streams, unreadable schedule posts).
       - name: Plan
@@ -137,6 +145,7 @@ jobs:
           ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
           FRIENDS_WEBHOOK: ${{ secrets.FRIENDS_WEBHOOK }}
           IGNORE_USERS: ${{ secrets.IGNORE_USERS }}
+          CODES_WEBHOOK: ${{ secrets.CODES_WEBHOOK }}
         run: python redeemer.py
 
       # Save state even if the run failed, so progress isn't lost

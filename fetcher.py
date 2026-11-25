@@ -52,6 +52,7 @@ DISCORD_API = "https://discord.com/api/v10"
 STATE_FILE = Path(os.environ.get("FETCH_STATE_FILE", "fetch_state.json"))
 FOUND_FILE = Path(os.environ.get("FOUND_FILE", "found_codes.json"))
 NEW_CODES_FILE = Path(os.environ.get("NEW_CODES_FILE", "new_codes.json"))  # handed to the redeemer
+REDEEM_STATE_FILE = Path(os.environ.get("REDEEM_STATE_FILE", "state.json"))  # redeemer's memory (read only)
 NOTICE_HOURS = 12   # schedule posts older than this don't get "can't read" / TikTok notices
 LOG_DIR = Path(os.environ.get("FETCH_LOG_DIR", "fetch_logs"))
 USER_AGENT = (
@@ -631,11 +632,11 @@ def stream_info(s):
             f"window {s['start']:%d/%m %H:%M}-{s['end']:%H:%M}")
 
 
-def record_found(code, s, kind, confirmed=False):
-    if confirmed:
+def record_found(code, s, kind, confirmed=False, verify=False):
+    if confirmed or verify:
         queue = load_json(NEW_CODES_FILE, [])
         queue.append({"code": code, "found_at": datetime.now(BKK).isoformat(),
-                      "source": f"{s['platform']} {s['id']}", "kind": kind})
+                      "source": f"{s['platform']} {s['id']}", "kind": kind, "verify": verify})
         save_json(NEW_CODES_FILE, queue)
     found = load_json(FOUND_FILE, [])
     found.append({"code": code, "stream": s["url"], "platform": s["platform"],
@@ -676,6 +677,32 @@ def quick_confirm(s, code):
     return (fresh > 0 and agree >= 1), notes
 
 
+def send_to_verify(code, s, st, how):
+    """Unconfirmed code: let the redeemer test it on one account. If the site accepts it
+    (success / already used) the redeemer posts it as confirmed and redeems everywhere.
+    Returns True if sent."""
+    verifying, rejected = st.setdefault("verifying", []), st.setdefault("rejected", [])
+    if code in verifying or code in rejected or len(verifying) >= MAX_GUESSES_PER_STREAM:
+        return False
+    verifying.append(code)
+    record_found(code, s, f"verify ({how})", verify=True)
+    return True
+
+
+def verification_results(st):
+    """Read what the redeemer found for codes this stream sent to verify (previous runs).
+    Returns the confirmed code, or None. Rejected codes are remembered and not sent again."""
+    verified = load_json(REDEEM_STATE_FILE, {}).get("verified", {})
+    for code in list(st.get("verifying", [])):
+        result = verified.get(code)
+        if result in ("success", "already_used"):
+            return code
+        if result:
+            st["verifying"].remove(code)
+            st.setdefault("rejected", []).append(code)
+    return None
+
+
 def check_stream(s, st):
     rec = {"time": datetime.now(BKK).isoformat(timespec="seconds"), "key": s["key"],
            "platform": s["platform"], "id": s["id"], "url": s["url"],
@@ -683,6 +710,14 @@ def check_stream(s, st):
            "schedule_posted_by": s["posted_by"],
            "window_start": s["start"].isoformat(), "window_end": s["end"].isoformat()}
     tag = f"{s['platform']} {s['id']}"
+
+    confirmed = verification_results(st)
+    if confirmed:
+        st["done"] = True  # one code per streamer: it was real, stop checking this stream
+        rec["decision"] = f"{confirmed} confirmed by redeem; stream done"
+        log_check(rec)
+        monitor(f"**{tag}** {datetime.now(BKK):%H:%M}\nDecision: {rec['decision']}")
+        return
 
     if s["platform"] == "youtube" and is_channel_ref(s["id"]):
         vid = resolve_youtube_live(s["id"])
@@ -721,7 +756,7 @@ def check_stream(s, st):
                         code_source[c] = "streamer/mod chat"
                 chat_guesses += [c for c in codes_from_text(t)
                                  if c not in labeled_only and c not in chat_guesses
-                                 and re.search(r"\d", c) and re.search(r"[A-Z]", c)]
+                                 and len(c) >= 6 and re.search(r"[A-Z]", c)]
         rec["pins"] = pins
         for p in pins:
             for c in codes_from_text(p):
@@ -733,13 +768,10 @@ def check_stream(s, st):
         rec["pin_error"] = repr(e)
         print(f"{s['key']}: pin/chat check failed {e!r}")
 
-    # Unlabeled letters+digits typed by the streamer/mod in YouTube chat: alert as possible
-    guessed = st.setdefault("guesses", [])
+    # Unlabeled code-like words typed by the streamer/mod in YouTube chat: test by redeeming
     for c in chat_guesses:
-        if c not in guessed and c not in pin_codes and len(guessed) < MAX_GUESSES_PER_STREAM:
-            guessed.append(c)
-            record_found(c, s, "guess (streamer/mod chat)")
-            codes_line("❓", c, tag, "streamer/mod chat, unconfirmed, not redeemed")
+        if c not in pin_codes and send_to_verify(c, s, st, "streamer/mod chat"):
+            rec.setdefault("sent_to_verify", []).append(c)
 
     if img is None and not pin_codes:
         # Can't see the screen (custom thumbnail and frame grab failed) and nothing in pins/chat
@@ -832,17 +864,13 @@ def check_stream(s, st):
             prev = st.get("token_streak", {})
             st["token_streak"] = {t: prev.get(t, 0) + 1 for t in tokens}
         streak = st.get("token_streak", {})
-        alerted = st.setdefault("guesses", [])
-        ready = [t for t, n in streak.items()
-                 if n >= GUESS_CHECKS and t not in alerted and len(t) >= 6]
+        ready = [t for t, n in streak.items() if n >= GUESS_CHECKS and len(t) >= 6]
         for tok in sorted(ready, key=lambda t: (-streak[t], -len(t))):
-            if len(alerted) >= MAX_GUESSES_PER_STREAM:
-                break
-            alerted.append(tok)
-            record_found(tok, s, "guess")
-            decision = f"guess {tok}"
-            codes_line("❓", tok, tag, f"screen, no label, seen {streak[tok]}x, not redeemed")
+            if send_to_verify(tok, s, st, f"screen, no label, seen {streak[tok]}x"):
+                decision = f"sent {tok} to verify by redeeming"
 
+    if rec.get("sent_to_verify") and decision == "nothing":
+        decision = f"sent {', '.join(rec['sent_to_verify'])} (streamer/mod chat) to verify by redeeming"
     rec["decision"] = decision
     rec["token_streak"] = st.get("token_streak", {})
     log_check(rec, img)

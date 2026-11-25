@@ -42,13 +42,14 @@ import random
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
 
 SITE = "https://tailstopia.online"
 DISCORD_API = "https://discord.com/api/v10"
+BKK = timezone(timedelta(hours=7))
 STATE_FILE = Path(os.environ.get("STATE_FILE", "state.json"))
 STREAM_CODES_FILE = Path(os.environ.get("STREAM_CODES_FILE", "new_codes.json"))
 USER_AGENT = (
@@ -95,6 +96,8 @@ def load_state():
 
 
 def save_state(state):
+    if len(state.get("verified", {})) > 300:
+        state["verified"] = dict(list(state["verified"].items())[-300:])
     for name in state["tried"]:
         state["tried"][name] = state["tried"][name][-2000:]  # keep the file small
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -270,6 +273,7 @@ def main():
         state["tried"].setdefault(n, [])
     state.setdefault("logged_out", [])
     state.setdefault("friends_sent", [])
+    state.setdefault("verified", {})   # code -> first site answer, for codes the fetcher asked to verify
     state["pending"] = [p for p in state["pending"] if p["code"].lower() not in NOT_CODES]
     if not state.get("cleanup_v1"):
         # One-time: drop words picked up from the bot's own notes before webhook posts
@@ -306,7 +310,8 @@ def main():
         for f in json.loads(STREAM_CODES_FILE.read_text(encoding="utf-8")):
             c = f["code"]
             if not tried_everywhere(c) and c not in queued:
-                state["pending"].append({"code": c, "posted": f["found_at"], "source": f.get("source", "stream"), "done": {}})
+                state["pending"].append({"code": c, "posted": f["found_at"], "source": f.get("source", "stream"),
+                                         "kind": f.get("kind", ""), "verify": bool(f.get("verify")), "done": {}})
                 queued.add(c)
 
     # Drop queued codes that have gotten too old
@@ -374,6 +379,20 @@ def main():
             item["done"][n] = status
             state["tried"][n].append(code)
             parts.append((n, status, detail))
+
+            if item.get("verify"):
+                # First real answer for an unconfirmed code decides if it's a code at all
+                state["verified"][code] = status
+                item["verify"] = False
+                if status in ("success", "already_used"):
+                    how = item.get("kind", "").replace("verify (", "").rstrip(")") or "unconfirmed"
+                    alert(f"🎁 {code} · {item['source']} ({how}, confirmed by redeem) · "
+                          f"{datetime.now(BKK):%H:%M}", hook_env="CODES_WEBHOOK")
+                else:
+                    # Not a code: don't try it on the other accounts
+                    for other in names:
+                        item["done"].setdefault(other, "not a code")
+                    break
 
         share_with_friends(item, state)
         if all(n in item["done"] for n in names):
