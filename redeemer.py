@@ -15,6 +15,9 @@ Environment variables (set as GitHub Actions secrets or in a .env):
                       Codes are redeemed on each account, in this order.
   SITE_COOKIE         Used only if SITE_COOKIES is empty: a single account called "main".
   ALERT_WEBHOOK       Optional. Discord webhook for the redeem report channel.
+  PAUSE_REDEEM        "true" = pass-through mode: nothing is redeemed. Confirmed stream codes
+                      go straight to the friend group channel; Discord code-channel posts
+                      are skipped (not queued for later).
   IGNORE_USERS        Optional. Posts in the code channel from these Discord users are
                       skipped. Comma-separated usernames, display names or user IDs.
                       Webhook posts are always skipped.
@@ -289,6 +292,10 @@ def main():
 
     queued = {p["code"] for p in state["pending"]}
 
+    if env("PAUSE_REDEEM", required=False).lower() == "true":
+        pass_through(state)
+        return
+
     # 1. Read new posts in the Discord code channel
     first_run = state["last_message_id"] is None
     messages = fetch_new_messages(state)
@@ -416,8 +423,14 @@ def share_with_friends(item, state):
         return
     if not any(v in ("success", "already_used") for v in item["done"].values()):
         return
+    post_to_friends(code, item.get("source", "discord"), state)
+
+
+def post_to_friends(code, src, state):
+    """Post a code to the friend group channel once (text = code only, source in an embed)."""
+    if code in state["friends_sent"]:
+        return
     state["friends_sent"] = (state["friends_sent"] + [code])[-500:]
-    src = item.get("source", "discord")
     where = "Discord" if src == "discord" else (
         f"{src.split(' ', 1)[1]} ({src.split(' ', 1)[0].capitalize()})" if " " in src else src)
     # Message text = the code only, so "Copy Text" copies just the code.
@@ -460,6 +473,23 @@ def format_result(code, source, parts):
             note = detail.split(" Raw:")[0]
         marks.append(f"{MARKS.get(status, '❔')} {name}" + (f" ({note})" if note else ""))
     return f"**{code}** · {source}\n" + "  ".join(marks)
+
+
+def pass_through(state):
+    """Paused: redeem nothing. Confirmed stream codes go straight to the friend group;
+    codes the fetcher only wanted verified are dropped (can't verify without redeeming).
+    Discord code-channel posts are read past, so nothing piles up for when it resumes."""
+    messages = fetch_new_messages(state)
+    if messages:
+        state["last_message_id"] = messages[-1]["id"]
+    if STREAM_CODES_FILE.exists():
+        for f in json.loads(STREAM_CODES_FILE.read_text(encoding="utf-8")):
+            if f.get("verify"):
+                print(f"paused: skipping unverified {f['code']}")
+                continue
+            post_to_friends(f["code"], f.get("source", "stream"), state)
+    print("Redeeming paused (PAUSE_REDEEM=true): pass-through only.")
+    save_state(state)
 
 
 def report(results, state):

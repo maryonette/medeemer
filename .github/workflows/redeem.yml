@@ -146,6 +146,9 @@ jobs:
           FRIENDS_WEBHOOK: ${{ secrets.FRIENDS_WEBHOOK }}
           IGNORE_USERS: ${{ secrets.IGNORE_USERS }}
           CODES_WEBHOOK: ${{ secrets.CODES_WEBHOOK }}
+          # Pause switch (pass-through, nothing redeemed): repo Settings -> Secrets and
+          # variables -> Actions -> Variables -> PAUSE_REDEEM = true. Delete it to resume.
+          PAUSE_REDEEM: ${{ vars.PAUSE_REDEEM }}
         run: python redeemer.py
 
       # Save state even if the run failed, so progress isn't lost
