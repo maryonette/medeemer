@@ -250,20 +250,59 @@ def is_channel_ref(ident):
     return bool(ident) and (ident.startswith("@") or "/" in ident)
 
 
+def youtube_cookie_dict():
+    """Cookies from the YT_COOKIES secret (Netscape cookies.txt) as a dict, plus consent cookies."""
+    jar = {"SOCS": "CAI", "CONSENT": "YES+"}
+    for line in os.environ.get("YT_COOKIES", "").splitlines():
+        f = line.strip().split("\t")
+        if len(f) >= 7 and not line.startswith("#") and "youtube" in f[0]:
+            jar[f[5]] = f[6]
+    return jar
+
+
 def resolve_youtube_live(ref):
-    """Channel (@handle, channel/UC..., c/name) -> video ID of its current live stream, or None."""
-    r = requests.get(
-        f"https://www.youtube.com/{ref}/live",
-        headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
-        cookies={"SOCS": "CAI", "CONSENT": "YES+"},
-        timeout=20,
-    )
-    if r.status_code != 200:
-        return None
-    canon = re.search(r'<link rel="canonical" href="[^"]*watch\?v=([\w-]{11})', r.text)
-    if canon and '"isLive":true' in r.text:
-        return canon.group(1)
-    return None
+    """Channel (@handle, channel/UC..., c/name) -> (video ID of its current live stream, reason).
+    1) the channel's /live page (with the YouTube cookies), 2) yt-dlp as a fallback."""
+    url = f"https://www.youtube.com/{ref}/live"
+    reason = ""
+    try:
+        r = requests.get(url, headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
+                         cookies=youtube_cookie_dict(), timeout=20)
+        canon = re.search(r'<link rel="canonical" href="[^"]*watch\?v=([\w-]{11})', r.text)
+        if r.status_code == 200 and canon and '"isLive":true' in r.text:
+            return canon.group(1), "live page"
+        if "consent." in r.url or "google.com/sorry" in r.url:
+            reason = f"page: blocked ({r.url.split('?')[0]})"
+        elif r.status_code != 200:
+            reason = f"page: HTTP {r.status_code}"
+        else:
+            reason = "page: no live video"
+    except requests.RequestException as e:
+        reason = f"page: {e.__class__.__name__}"
+
+    # Fallback: yt-dlp understands channel /live links
+    cmd = ["yt-dlp", "--print", "id", "--no-warnings", "--skip-download"]
+    cookie_file = None
+    if os.environ.get("YT_COOKIES", "").strip():
+        cookie_file = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False)
+        cookie_file.write(os.environ["YT_COOKIES"].strip() + "\n")
+        cookie_file.close()
+        cmd += ["--cookies", cookie_file.name]
+    try:
+        y = subprocess.run(cmd + [url], capture_output=True, text=True, timeout=90)
+        vid = y.stdout.strip().splitlines()[0] if y.stdout.strip() else ""
+        if re.fullmatch(r"[\w-]{11}", vid):
+            return vid, "yt-dlp"
+        err = (y.stderr.strip().splitlines() or ["no output"])[-1]
+        reason += f"; yt-dlp: {err[:140]}"
+    except FileNotFoundError:
+        reason += "; yt-dlp not installed"
+    except subprocess.TimeoutExpired:
+        reason += "; yt-dlp timed out"
+    finally:
+        if cookie_file:
+            os.unlink(cookie_file.name)
+    return None, reason
 
 
 def build_streams(messages):
@@ -744,12 +783,17 @@ def check_stream(s, st):
         return
 
     if s["platform"] == "youtube" and is_channel_ref(s["id"]):
-        vid = resolve_youtube_live(s["id"])
-        rec["resolved_video"] = vid
+        vid, how = resolve_youtube_live(s["id"])
+        rec["resolved_video"], rec["resolve"] = vid, how
         if not vid:
             rec["status"] = "offline"
-            print(f"{s['key']}: channel not live")
+            print(f"{s['key']}: channel live video not found ({how})")
             log_check(rec)
+            # Tell the monitor once per stream, so this doesn't fail silently
+            if not st.get("resolve_noted") and datetime.now(BKK) >= s["start"] + timedelta(minutes=15):
+                st["resolve_noted"] = True
+                alert(f"youtube {s['id']}: couldn't find a live video for this channel 15+ min into "
+                      f"its window ({how}). Check it yourself.")
             return
         st["video_id"] = vid
         s = dict(s, id=vid)  # the rest works on the video
