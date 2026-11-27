@@ -430,7 +430,9 @@ def grab_youtube_frame(video_id, url=None):
             cmd += ["--cookies", cookie_file.name]
         try:
             r = subprocess.run(cmd + [url or f"https://www.youtube.com/watch?v={video_id}"],
-                               capture_output=True, text=True, timeout=90)
+                               capture_output=True, text=True, timeout=150)
+        except subprocess.TimeoutExpired:
+            return None, "yt-dlp timed out (150 s) getting the video link"
         finally:
             if cookie_file:
                 os.unlink(cookie_file.name)
@@ -441,10 +443,16 @@ def grab_youtube_frame(video_id, url=None):
             return None, f"{tag} " + (r.stderr.strip().splitlines() or ["yt-dlp gave no URL"])[-1][:160]
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "frame.jpg")
-            f = subprocess.run(
-                ["ffmpeg", "-y", "-loglevel", "error", "-i", url, "-frames:v", "1", "-q:v", "2", out],
-                capture_output=True, text=True, timeout=90,
-            )
+            hls = ".m3u8" in url or "manifest" in url
+            cmd = ["ffmpeg", "-y", "-loglevel", "error",
+                   "-rw_timeout", "20000000"]                  # give up on a stalled read after 20 s
+            if hls:
+                cmd += ["-live_start_index", "-1"]           # start at the newest segment: faster
+            cmd += ["-i", url, "-frames:v", "1", "-q:v", "2", out]
+            try:
+                f = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                return None, "ffmpeg timed out (60 s) reading a frame"
             if os.path.exists(out):
                 return Path(out).read_bytes(), None
             return None, (f.stderr.strip().splitlines() or ["ffmpeg made no frame"])[-1][:200]
