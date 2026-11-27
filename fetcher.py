@@ -416,50 +416,57 @@ def grab_frame(s):
 
 
 def grab_youtube_frame(video_id, url=None):
-    """One real frame from a live stream via yt-dlp + ffmpeg. Returns (bytes, error).
-    If YT_COOKIES is set (cookies.txt content from a throwaway Google account),
-    it's passed to yt-dlp to get past YouTube's "confirm you're not a bot" check."""
+    """One real frame from a live stream (YouTube, or Twitch when url is given).
+    yt-dlp downloads the live stream itself (it handles the headers, cookies and live
+    details) and pipes it into ffmpeg, which keeps the first frame; then the download
+    is stopped. Returns (bytes, error).
+    If YT_COOKIES is set (cookies.txt from a throwaway Google account) it's passed to
+    yt-dlp for YouTube, to get past YouTube's "confirm you're not a bot" check."""
+    page = url or f"https://www.youtube.com/watch?v={video_id}"
+    cookies = os.environ.get("YT_COOKIES", "").strip() if url is None else ""
+    cookie_file = None
+    tag = ""
+    if cookies:
+        cookie_file = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False)
+        cookie_file.write(cookies + "\n")
+        cookie_file.close()
+        n = len([l for l in cookies.splitlines() if l.strip() and not l.startswith("#")])
+        tag = f"[cookies: {n} lines] "
+    elif url is None:
+        tag = "[no cookies] "
+    ytdlp = ["yt-dlp", "-q", "--no-warnings", "--no-part", "--hls-use-mpegts",
+             "-f", "best[height<=720]/best/bestvideo[height<=720]/bestvideo", "-o", "-"]
+    if cookie_file:
+        ytdlp += ["--cookies", cookie_file.name]
+    yt = None
     try:
-        cmd = ["yt-dlp", "-g", "-f", "best[height<=720]/best/bestvideo[height<=720]/bestvideo", "--no-warnings"]
-        cookies = os.environ.get("YT_COOKIES", "").strip() if url is None else ""
-        cookie_file = None
-        if cookies:
-            cookie_file = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False)
-            cookie_file.write(cookies + "\n")
-            cookie_file.close()
-            cmd += ["--cookies", cookie_file.name]
-        try:
-            r = subprocess.run(cmd + [url or f"https://www.youtube.com/watch?v={video_id}"],
-                               capture_output=True, text=True, timeout=150)
-        except subprocess.TimeoutExpired:
-            return None, "yt-dlp timed out (150 s) getting the video link"
-        finally:
-            if cookie_file:
-                os.unlink(cookie_file.name)
-        url = r.stdout.strip().splitlines()[0] if r.stdout.strip() else ""
-        if not url:
-            n = len([l for l in cookies.splitlines() if l.strip() and not l.startswith("#")])
-            tag = f"[cookies: {n} lines]" if cookies else "[no cookies]"
-            return None, f"{tag} " + (r.stderr.strip().splitlines() or ["yt-dlp gave no URL"])[-1][:160]
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "frame.jpg")
-            hls = ".m3u8" in url or "manifest" in url
-            cmd = ["ffmpeg", "-y", "-loglevel", "error",
-                   "-rw_timeout", "20000000"]                  # give up on a stalled read after 20 s
-            if hls:
-                cmd += ["-live_start_index", "-1"]           # start at the newest segment: faster
-            cmd += ["-i", url, "-frames:v", "1", "-q:v", "2", out]
+            yt = subprocess.Popen(ytdlp + [page], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
-                f = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                f = subprocess.run(
+                    ["ffmpeg", "-y", "-loglevel", "error", "-i", "pipe:0",
+                     "-frames:v", "1", "-q:v", "2", out],
+                    stdin=yt.stdout, capture_output=False, stderr=subprocess.PIPE,
+                    text=True, timeout=120,
+                )
             except subprocess.TimeoutExpired:
-                return None, "ffmpeg timed out (60 s) reading a frame"
-            if os.path.exists(out):
+                return None, f"{tag}timed out (120 s) waiting for the first frame"
+            finally:
+                yt.kill()
+            if os.path.exists(out) and os.path.getsize(out) > 0:
                 return Path(out).read_bytes(), None
-            return None, (f.stderr.strip().splitlines() or ["ffmpeg made no frame"])[-1][:200]
+            err = yt.stderr.read().decode(errors="replace").strip().splitlines()
+            fe = (f.stderr or "").strip().splitlines()
+            msg = (err[-1] if err else "") or (fe[-1] if fe else "no frame")
+            return None, tag + msg[:180]
     except FileNotFoundError as e:
         return None, f"tool missing: {e.filename}"
-    except subprocess.TimeoutExpired:
-        return None, "timed out"
+    finally:
+        if yt and yt.poll() is None:
+            yt.kill()
+        if cookie_file:
+            os.unlink(cookie_file.name)
 
 
 # ---------------------------------------------------------------- Twitch pins
@@ -789,6 +796,14 @@ def check_stream(s, st):
         log_check(rec)
         monitor(f"**{tag}** {datetime.now(BKK):%H:%M}\nDecision: {rec['decision']}")
         return
+    # Codes still waiting for an answer (e.g. redeeming was paused): hand them over again.
+    # The redeemer ignores ones it already answered or already posted.
+    for code in st.get("verifying", []):
+        queue = load_json(NEW_CODES_FILE, [])
+        if not any(q["code"] == code for q in queue):
+            queue.append({"code": code, "found_at": datetime.now(BKK).isoformat(),
+                          "source": f"{s['platform']} {s['id']}", "kind": "verify (resent)", "verify": True})
+            save_json(NEW_CODES_FILE, queue)
 
     if s["platform"] == "youtube" and is_channel_ref(s["id"]):
         vid, how = resolve_youtube_live(s["id"])

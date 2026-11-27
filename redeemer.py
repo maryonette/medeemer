@@ -294,6 +294,7 @@ def main():
 
     pause = env("PAUSE_REDEEM", required=False)
     print(f"PAUSE_REDEEM setting received: {pause!r}")
+    state.setdefault("verified", {})
     if pause.lower() in ("true", "1", "yes", "on"):
         pass_through(state)
         return
@@ -318,6 +319,8 @@ def main():
     if STREAM_CODES_FILE.exists():
         for f in json.loads(STREAM_CODES_FILE.read_text(encoding="utf-8")):
             c = f["code"]
+            if f.get("verify") and c in state["verified"]:
+                continue  # already answered (resent by the fetcher)
             if not tried_everywhere(c) and c not in queued:
                 state["pending"].append({"code": c, "posted": f["found_at"], "source": f.get("source", "stream"),
                                          "kind": f.get("kind", ""), "verify": bool(f.get("verify")), "done": {}})
@@ -478,17 +481,17 @@ def format_result(code, source, parts):
 
 
 def pass_through(state):
-    """Paused: redeem nothing. Confirmed stream codes go straight to the friend group;
-    codes the fetcher only wanted verified are dropped (can't verify without redeeming).
+    """Paused: redeem nothing. Stream codes go straight to the friend group, including
+    ones the fetcher would normally test by redeeming (unlabeled codes): with redeeming
+    paused there's no way to test them, so they're passed through untested.
     Discord code-channel posts are read past, so nothing piles up for when it resumes."""
     messages = fetch_new_messages(state)
     if messages:
         state["last_message_id"] = messages[-1]["id"]
     if STREAM_CODES_FILE.exists():
         for f in json.loads(STREAM_CODES_FILE.read_text(encoding="utf-8")):
-            if f.get("verify"):
-                print(f"paused: skipping unverified {f['code']}")
-                continue
+            if f.get("verify") and state["verified"].get(f["code"]) not in (None, "success", "already_used"):
+                continue  # the site already said it's not a code
             post_to_friends(f["code"], f.get("source", "stream"), state)
     print("Redeeming paused (PAUSE_REDEEM=true): pass-through only.")
     save_state(state)
