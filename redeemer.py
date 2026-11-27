@@ -292,7 +292,9 @@ def main():
 
     queued = {p["code"] for p in state["pending"]}
 
-    if env("PAUSE_REDEEM", required=False).lower() == "true":
+    pause = env("PAUSE_REDEEM", required=False)
+    print(f"PAUSE_REDEEM setting received: {pause!r}")
+    if pause.lower() in ("true", "1", "yes", "on"):
         pass_through(state)
         return
 
