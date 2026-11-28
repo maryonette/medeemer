@@ -1,4 +1,4 @@
-# TailsTopia code redeemer
+#Code redeemer
 
 Runs on GitHub Actions, started every 10 minutes by cron-job.org.
 
