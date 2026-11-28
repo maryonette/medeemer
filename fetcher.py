@@ -944,8 +944,10 @@ def check_stream(s, st):
                 # Big all-letter text with no label: could be an overlay word. Test it once.
                 if send_to_verify(code, s, st, "screen, big text, no label"):
                     decision = f"{code} steady on screen but no label: sent to verify by redeeming"
+                elif code in st.get("rejected", []):
+                    decision = f"{code}: site said it's not a valid code (rejected earlier)"
                 else:
-                    decision = f"{code} already sent to verify or rejected"
+                    decision = f"{code}: handed to the redeemer, waiting for its answer"
             elif ok:
                 st["done"] = True
                 record_found(code, s, "screen (quick confirm)", confirmed=True)
