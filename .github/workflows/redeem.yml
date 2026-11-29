@@ -66,7 +66,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-tha
           which ffmpeg || sudo apt-get install -y -qq ffmpeg
-          pip install -U "yt-dlp[default]" rapidocr_onnxruntime
+          # --pre: newest yt-dlp build, which gets YouTube fixes days before regular releases
+          pip install -U --pre "yt-dlp[default]" rapidocr_onnxruntime
 
       - name: Check streams
         if: steps.plan.outputs.active == 'true'

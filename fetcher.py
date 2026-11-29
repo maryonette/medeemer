@@ -416,6 +416,27 @@ def grab_frame(s):
 
 
 def grab_youtube_frame(video_id, url=None):
+    """One real frame, trying other yt-dlp options when YouTube fails (YouTube only):
+    1) normal, 2) other YouTube player clients, 3) without cookies.
+    Returns (bytes, error); the error lists every try."""
+    if url is not None:  # Twitch: one try
+        return _grab_once(None, url=url)
+    tries = [("normal", [], True),
+             ("other clients", ["--extractor-args", "youtube:player_client=tv,web_safari,mweb"], True),
+             ("no cookies", [], False)]
+    errors = []
+    for name, extra, with_cookies in tries:
+        frame, err = _grab_once(video_id, extra=extra, with_cookies=with_cookies,
+                                timeout=120 if not errors else 75)
+        if frame:
+            return frame, None
+        errors.append(f"{name}: {err}")
+        if "not a bot" in (err or "") and not with_cookies:
+            break
+    return None, " | ".join(errors)
+
+
+def _grab_once(video_id, url=None, extra=(), with_cookies=True, timeout=120):
     """One real frame from a live stream (YouTube, or Twitch when url is given).
     yt-dlp downloads the live stream itself (it handles the headers, cookies and live
     details) and pipes it into ffmpeg, which keeps the first frame; then the download
@@ -423,7 +444,7 @@ def grab_youtube_frame(video_id, url=None):
     If YT_COOKIES is set (cookies.txt from a throwaway Google account) it's passed to
     yt-dlp for YouTube, to get past YouTube's "confirm you're not a bot" check."""
     page = url or f"https://www.youtube.com/watch?v={video_id}"
-    cookies = os.environ.get("YT_COOKIES", "").strip() if url is None else ""
+    cookies = os.environ.get("YT_COOKIES", "").strip() if (url is None and with_cookies) else ""
     cookie_file = None
     tag = ""
     if cookies:
@@ -432,12 +453,13 @@ def grab_youtube_frame(video_id, url=None):
         cookie_file.close()
         n = len([l for l in cookies.splitlines() if l.strip() and not l.startswith("#")])
         tag = f"[cookies: {n} lines] "
-    elif url is None:
+    elif url is None and with_cookies:
         tag = "[no cookies] "
     ytdlp = ["yt-dlp", "-q", "--no-warnings", "--no-part", "--hls-use-mpegts",
              "-f", "best[height<=720]/best/bestvideo[height<=720]/bestvideo", "-o", "-"]
     if cookie_file:
         ytdlp += ["--cookies", cookie_file.name]
+    ytdlp += list(extra)
     yt = None
     try:
         with tempfile.TemporaryDirectory() as tmp:
@@ -448,10 +470,10 @@ def grab_youtube_frame(video_id, url=None):
                     ["ffmpeg", "-y", "-loglevel", "error", "-i", "pipe:0",
                      "-frames:v", "1", "-q:v", "2", out],
                     stdin=yt.stdout, capture_output=False, stderr=subprocess.PIPE,
-                    text=True, timeout=120,
+                    text=True, timeout=timeout,
                 )
             except subprocess.TimeoutExpired:
-                return None, f"{tag}timed out (120 s) waiting for the first frame"
+                return None, f"{tag}timed out ({timeout} s) waiting for the first frame"
             finally:
                 yt.kill()
             if os.path.exists(out) and os.path.getsize(out) > 0:
@@ -459,7 +481,7 @@ def grab_youtube_frame(video_id, url=None):
             err = yt.stderr.read().decode(errors="replace").strip().splitlines()
             fe = (f.stderr or "").strip().splitlines()
             msg = (err[-1] if err else "") or (fe[-1] if fe else "no frame")
-            return None, tag + msg[:180]
+            return None, tag + msg[:120]
     except FileNotFoundError as e:
         return None, f"tool missing: {e.filename}"
     finally:
