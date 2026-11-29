@@ -432,7 +432,8 @@ def share_with_friends(item, state):
 
 
 def post_to_friends(code, src, state):
-    """Post a code to the friend group channel once (text = code only, source in an embed)."""
+    """Post a code to the friend group channel once: plain code as the message text,
+    plus a box with the code in a code block and where it came from."""
     if code in state["friends_sent"]:
         return
     state["friends_sent"] = (state["friends_sent"] + [code])[-500:]
@@ -444,8 +445,11 @@ def post_to_friends(code, src, state):
     hook = env("FRIENDS_WEBHOOK", required=False)
     if hook:
         try:
+            # Both ways to copy: message text = plain code (Copy Text gives just the code),
+            # box underneath = the code in a code block + where it came from.
             requests.post(hook, json={"content": code,
-                                      "embeds": [{"description": where, "color": 0xF5A623}]},
+                                      "embeds": [{"description": f"```\n{code}\n```\n{where}",
+                                                  "color": 0xF5A623}]},
                           timeout=15)
         except requests.RequestException as e:
             print(f"Friends post failed: {e}")
