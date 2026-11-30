@@ -581,7 +581,7 @@ def get_youtube_chat(video_id):
 def codes_from_text(text):
     """Codes from typed text (pins). Labeled first; otherwise any all-caps word with a letter."""
     labeled = [m.group(1) for m in LABEL_RE.finditer(text)
-               if m.group(1).isupper() and m.group(1) not in STOPWORDS]
+               if ok_labeled(m.group(1))]
     others = [t for t in TOKEN_RE.findall(text)
               if t not in STOPWORDS and not t.isdigit() and t not in labeled]
     return labeled + others
@@ -644,6 +644,13 @@ def edit_distance(a, b):
     return prev[-1]
 
 
+def ok_labeled(code):
+    """A code right after a label (โค้ด : / code: / tailstopia:) may be any case
+    (e.g. "lonelymiso30"); it just needs a letter, 4+ chars and not a common word."""
+    return (len(code) >= 4 and re.search(r"[A-Za-z]", code) is not None
+            and code.upper() not in STOPWORDS)
+
+
 def is_code_like(tok):
     return bool(re.search(r"\d", tok) and re.search(r"[A-Z]", tok))
 
@@ -671,6 +678,17 @@ def ocr(image_bytes):
             heights[tok] = max(heights.get(tok, 0), height)
             conf[tok] = max(conf.get(tok, 0), c)
             boxes.setdefault(tok, box)
+    # Big "label : code" text (RapidOCR can't read the Thai label, e.g. "Tnn:lonelymiso30").
+    # Only big text (>= 5% of the height): chat lines are ~2-3%.
+    rapid_labeled, any_case = [], {}
+    for text, height, c, box in words:
+        for w in re.findall(r"[A-Za-z0-9]{4,20}", text):
+            any_case.setdefault(w, c)
+        m = re.match(r"^\W*[^\s:：]{0,5}\s*[:：]\s*([A-Za-z0-9]{4,20})\s*$", text)
+        if m and height / img.height >= 0.05 and ok_labeled(m.group(1)) and not m.group(1).isdigit():
+            rapid_labeled.append(m.group(1))
+            conf[m.group(1)] = max(conf.get(m.group(1), 0), c)
+    raw["rapid_labeled"] = rapid_labeled
     raw["conf"] = conf
 
     # 2. Tesseract (Thai + English): the labels
@@ -686,16 +704,20 @@ def ocr(image_bytes):
             raw[name] = text
             for m in LABEL_RE.finditer(text):
                 code = m.group(1)
-                if code.isupper() and code not in tess_labeled and code not in STOPWORDS:
+                if ok_labeled(code) and code not in tess_labeled:
                     tess_labeled.append(code)
 
     # 3. Labeled codes, spelled the way RapidOCR read them when there's a close match
-    labeled = []
+    labeled = list(rapid_labeled)
     for code in tess_labeled:
-        close = sorted(tokens, key=lambda t: edit_distance(code, t))
-        best = close[0] if close and edit_distance(code, close[0]) <= max(2, len(code) // 3) else code
+        candidates = set(tokens) | set(any_case)
+        close = sorted(candidates, key=lambda t: edit_distance(code.lower(), t.lower()))
+        best = (close[0] if close and edit_distance(code.lower(), close[0].lower()) <= max(2, len(code) // 3)
+                else code)
         if best not in labeled:
             labeled.append(best)
+        if best in any_case:
+            conf[best] = max(conf.get(best, 0), any_case[best])
 
     # 4. Big text counts as labeled: letters+digits at BIG_TEXT, all letters at BIG_TEXT_LETTERS
     for tok, h in heights.items():
@@ -710,8 +732,9 @@ def ocr(image_bytes):
     raw["counters"] = sorted(counters)
 
     def overlay(tok):
-        return (any(w in tok for w in OVERLAY_WORDS)
-                or any(c in tok or edit_distance(tok, c) <= 1 for c in counters))
+        t = tok.upper()
+        return (any(w in t for w in OVERLAY_WORDS)
+                or any(c in t or edit_distance(t, c) <= 1 for c in counters))
     labeled = [c for c in labeled if not overlay(c)]
     tokens = {t for t in tokens if not overlay(t)}
     raw["tess_labeled"] = [c for c in tess_labeled if not overlay(c)]
@@ -866,7 +889,7 @@ def check_stream(s, st):
             rec["staff_chat"] = [f"{role}: {t}" for role, t in staff_msgs]
             for _, t in staff_msgs:
                 labeled_only = [m.group(1) for m in LABEL_RE.finditer(t)
-                                if m.group(1).isupper() and m.group(1) not in STOPWORDS]
+                                if ok_labeled(m.group(1))]
                 for c in labeled_only:
                     if c not in pin_codes:
                         pin_codes.append(c)
