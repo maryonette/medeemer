@@ -655,7 +655,42 @@ def is_code_like(tok):
     return bool(re.search(r"\d", tok) and re.search(r"[A-Z]", tok))
 
 
-def ocr(image_bytes):
+def streamer_names(s):
+    """Name parts of the streamer (from the channel link), used to fix misread codes:
+    twitch naffy_epr -> ["naffy", "epr"], youtube @ryzel199x -> ["ryzel"], "lonelymiso"."""
+    ident = s.get("name") or s["id"]
+    if s["platform"] == "youtube" and not ident.startswith("@"):
+        return []  # a bare video ID has no name in it
+    parts = re.split(r"[^a-z]+", ident.lower().lstrip("@").split("/")[-1])
+    return [p for p in parts if len(p) >= 4]
+
+
+def fix_with_names(code, names):
+    """Codes often contain the streamer's name. If part of the code is within 2 letters
+    of a name (lookalike misreads like l->T, o->0), replace that part with the exact name.
+    "Tonelymis030" + "lonelymiso" -> "lonelymiso30". Returns the code, fixed or not."""
+    for name in sorted(names, key=len, reverse=True):
+        n = len(name)
+        if n > len(code):
+            continue
+        best = None
+        for i in range(len(code) - n + 1):
+            d = edit_distance(code[i:i + n].lower(), name)
+            if best is None or d < best[0]:
+                best = (d, i)
+        d, i = best
+        if 0 < d <= max(1, n // 4):
+            window = code[i:i + n]
+            letters = [ch for ch in window if ch.isalpha()]
+            upper = sum(ch.isupper() for ch in letters) > len(letters) / 2
+            # Same letter: keep its case. Misread spot: follow the window's usual case.
+            fixed = "".join(o if o.lower() == c else (c.upper() if upper else c)
+                            for o, c in zip(window, name))
+            return code[:i] + fixed + code[i + n:]
+    return code
+
+
+def ocr(image_bytes, names=()):
     """Return (labeled codes, other all-caps tokens, raw text per reader).
 
     RapidOCR reads the words (accurate spelling). Tesseract with Thai runs on
@@ -739,6 +774,17 @@ def ocr(image_bytes):
     tokens = {t for t in tokens if not overlay(t)}
     raw["tess_labeled"] = [c for c in tess_labeled if not overlay(c)]
 
+    # Fix lookalike misreads using the streamer's name ("Tonelymis030" -> "lonelymiso30")
+    if names:
+        fixes = {c: fix_with_names(c, names) for c in set(labeled) | tokens}
+        fixes = {a: b for a, b in fixes.items() if a != b}
+        if fixes:
+            raw["name_fixes"] = fixes
+            labeled = list(dict.fromkeys(fixes.get(c, c) for c in labeled))
+            tokens = {fixes.get(t, t) for t in tokens}
+            for a, b in fixes.items():
+                conf[b] = max(conf.get(b, 0), conf.get(a, 0))
+
     # drop partial reads that are inside a longer read ("NXD343" inside "JWNXD343")
     tokens = {t for t in tokens if not any(t != o and t in o for o in tokens)}
     labeled = [c for c in labeled if not any(c != o and c in o for o in labeled)]
@@ -786,7 +832,7 @@ def quick_confirm(s, code):
             notes.append(f"frame {i + 1}: {err}")
             continue
         fresh += 1
-        lab, tok, _ = ocr(frame)
+        lab, tok, _ = ocr(frame, streamer_names(s))
         if read_matches(code, lab, tok):
             agree += 1
             notes.append(f"frame {i + 1}: same")
@@ -868,7 +914,7 @@ def check_stream(s, st):
                       f"its window ({how}). Check it yourself.")
             return
         st["video_id"] = vid
-        s = dict(s, id=vid)  # the rest works on the video
+        s = dict(s, id=vid, name=s["id"])  # the rest works on the video; keep the channel name
         tag = f"youtube {rec['id']}"
 
     img, status = get_image(s)
@@ -962,7 +1008,7 @@ def check_stream(s, st):
     labeled, tokens, raw = [], set(), {}
     t0 = time.time()
     if not same_image:  # skip reading an image we already read
-        labeled, tokens, raw = ocr(img)
+        labeled, tokens, raw = ocr(img, streamer_names(s))
     rec.update({"image_labeled": labeled, "tokens": sorted(tokens), "raw": raw,
                 "ocr_seconds": round(time.time() - t0, 1)})
     # Pin codes count as labeled (the streamer typed them), and come first
