@@ -63,6 +63,8 @@ USER_AGENT = (
 START_EARLY = timedelta(minutes=5)    # start checking a bit before the posted time
 END_LATE = timedelta(minutes=30)      # keep checking a bit after the posted end
 MAX_GUESSES_PER_STREAM = 2            # unlabeled codes alerted per stream, at most
+GUESS_MIN_CONF = 0.75   # unlabeled words below this reader confidence are never sent anywhere
+                        # (Thai text misread as Latin, e.g. a player name -> "BLUCUHENSLM", reads ~0.6)
 GUESS_CHECKS = int(os.environ.get("GUESS_CHECKS", "3"))  # checks in a row an unlabeled word must appear
 QUICK_MIN_CONF = 0.70                 # reader confidence needed to quick-confirm in the same run
 QUICK_READS = 2                       # fresh frames grabbed to quick-confirm
@@ -618,7 +620,7 @@ _RAPID = None
 
 def rapid_words(image_bytes):
     """Neural text reader (RapidOCR). Much better than Tesseract on stream fonts,
-    but English/Chinese only. Returns [(text, height in px, confidence)]."""
+    but English/Chinese only. Returns [(text, height in px, confidence, (x0, y0, x1, y1))]."""
     global _RAPID
     if _RAPID is None:
         from rapidocr_onnxruntime import RapidOCR
@@ -626,9 +628,10 @@ def rapid_words(image_bytes):
     result, _ = _RAPID(image_bytes)
     out = []
     for box, text, conf in result or []:
-        ys = [pt[1] for pt in box]
-        out.append((text, max(ys) - min(ys), float(conf)))
+        xs, ys = [pt[0] for pt in box], [pt[1] for pt in box]
+        out.append((text, max(ys) - min(ys), float(conf), (min(xs), min(ys), max(xs), max(ys))))
     return out
+
 
 
 def edit_distance(a, b):
@@ -658,15 +661,16 @@ def ocr(image_bytes):
 
     # 1. RapidOCR: the words
     words = rapid_words(image_bytes)
-    raw["rapid"] = [f"{t} ({c:.2f})" for t, _, c in words]
-    tokens, heights, conf = set(), {}, {}
-    for text, height, c in words:
+    raw["rapid"] = [f"{t} ({c:.2f})" for t, _, c, _ in words]
+    tokens, heights, conf, boxes = set(), {}, {}, {}
+    for text, height, c, box in words:
         for tok in TOKEN_RE.findall(text):
             if tok in STOPWORDS or tok.isdigit() or UI_STAT_RE.match(tok):
                 continue
             tokens.add(tok)
             heights[tok] = max(heights.get(tok, 0), height)
             conf[tok] = max(conf.get(tok, 0), c)
+            boxes.setdefault(tok, box)
     raw["conf"] = conf
 
     # 2. Tesseract (Thai + English): the labels
@@ -702,7 +706,7 @@ def ocr(image_bytes):
             raw.setdefault("big_text", []).append(tok)
 
     # Not codes: overlay words and counters ("DEATH : 3"), including misreads of them
-    counters = {m.group(1).upper() for t, _, _ in words for m in COUNTER_RE.finditer(t)}
+    counters = {m.group(1).upper() for t, _, _, _ in words for m in COUNTER_RE.finditer(t)}
     raw["counters"] = sorted(counters)
 
     def overlay(tok):
@@ -988,7 +992,8 @@ def check_stream(s, st):
             prev = st.get("token_streak", {})
             st["token_streak"] = {t: prev.get(t, 0) + 1 for t in tokens}
         streak = st.get("token_streak", {})
-        ready = [t for t, n in streak.items() if n >= GUESS_CHECKS and len(t) >= 6]
+        ready = [t for t, n in streak.items()
+                 if n >= GUESS_CHECKS and len(t) >= 6 and conf.get(t, 0) >= GUESS_MIN_CONF]
         for tok in sorted(ready, key=lambda t: (-streak[t], -len(t))):
             if send_to_verify(tok, s, st, f"screen, no label, seen {streak[tok]}x"):
                 decision = f"sent {tok} to verify by redeeming"
