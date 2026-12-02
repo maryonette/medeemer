@@ -175,12 +175,22 @@ def log_check(record, image_bytes=None):
 # ---------------------------------------------------------------- schedule
 
 def fetch_schedule_messages():
-    r = requests.get(
-        f"{DISCORD_API}/channels/{env('DISCORD_SCHEDULE_CHANNEL_ID')}/messages",
-        headers={"Authorization": env("DISCORD_AUTH"), "User-Agent": USER_AGENT},
-        params={"limit": 30},
-        timeout=20,
-    )
+    """Schedule posts, or None if Discord didn't answer (after one retry)."""
+    r = None
+    for attempt in (1, 2):
+        try:
+            r = requests.get(
+                f"{DISCORD_API}/channels/{env('DISCORD_SCHEDULE_CHANNEL_ID')}/messages",
+                headers={"Authorization": env("DISCORD_AUTH"), "User-Agent": USER_AGENT},
+                params={"limit": 30},
+                timeout=30,
+            )
+            break
+        except requests.RequestException as e:
+            print(f"Discord read failed (try {attempt}): {e.__class__.__name__}")
+            if attempt == 2:
+                return None
+            time.sleep(5)
     if r.status_code in (401, 403):
         alert(f"Fetcher: Discord auth failed ({r.status_code}) on the schedule channel.")
         sys.exit(1)
@@ -1088,6 +1098,13 @@ def main():
     plan_only = "--plan" in sys.argv
     now = datetime.now(BKK)
     messages = fetch_schedule_messages()
+    if messages is None:
+        # Discord didn't answer: skip this run and leave saved progress untouched
+        print("Skipping this run: couldn't read the schedule channel.")
+        if plan_only and os.environ.get("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                f.write("active=false\n")
+        return
     streams = build_streams(messages)
     state = load_json(STATE_FILE, {})
     schedule_notices(messages, state, now)

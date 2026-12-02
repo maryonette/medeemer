@@ -130,12 +130,25 @@ def fetch_new_messages(state):
     else:
         params["limit"] = 1  # first run: just find the newest post
 
-    r = requests.get(url, headers=headers, params=params, timeout=20)
-    if r.status_code == 429:
-        wait = r.json().get("retry_after", 5)
-        print(f"Discord rate limit, waiting {wait}s")
-        time.sleep(float(wait) + 0.5)
-        r = requests.get(url, headers=headers, params=params, timeout=20)
+    r = None
+    for attempt in (1, 2):
+        try:
+            r = requests.get(url, headers=headers, params=params, timeout=30)
+        except requests.RequestException as e:
+            # Discord slow or down: try once more, then skip Discord this run.
+            # Nothing is lost: the same posts are read next run (last seen post unchanged).
+            print(f"Discord read failed (try {attempt}): {e.__class__.__name__}")
+            if attempt == 2:
+                print("Skipping the Discord code channel this run.")
+                return []
+            time.sleep(5)
+            continue
+        if r.status_code == 429:
+            wait = r.json().get("retry_after", 5)
+            print(f"Discord rate limit, waiting {wait}s")
+            time.sleep(float(wait) + 0.5)
+            continue
+        break
     if r.status_code in (401, 403):
         alert(f"Discord auth failed ({r.status_code}). Token revoked or no channel access.")
         sys.exit(1)
