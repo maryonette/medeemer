@@ -164,6 +164,7 @@ jobs:
           DISCORD_AUTH: ${{ secrets.DISCORD_AUTH }}
           DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
           SITE_COOKIES: ${{ secrets.SITE_COOKIES }}
+          SITE_URL: ${{ vars.SITE_URL || secrets.SITE_URL }}
           SITE_COOKIE: ${{ secrets.SITE_COOKIE }}
           ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
           FRIENDS_WEBHOOK: ${{ secrets.FRIENDS_WEBHOOK }}

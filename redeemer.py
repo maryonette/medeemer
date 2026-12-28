@@ -2,7 +2,7 @@
 TailsTopia code redeemer.
 
 Polls a Discord channel for new messages, treats every word in them as a
-candidate code, and redeems each one on https://tailstopia.online/redeem,
+candidate code, and redeems each one on the site's /redeem page (SITE_URL),
 on every account. Also redeems confirmed stream codes handed over by the fetcher
 (new_codes.json, downloaded by the workflow).
 
@@ -50,7 +50,8 @@ from pathlib import Path
 
 import requests
 
-SITE = "https://tailstopia.online"
+# The site moved from tailstopia.online in Dec 2026; set SITE_URL (variable or secret) if it moves again
+SITE = (os.environ.get("SITE_URL") or "https://tailstopia.12tails-th.com").rstrip("/")
 DISCORD_API = "https://discord.com/api/v10"
 BKK = timezone(timedelta(hours=7))
 STATE_FILE = Path(os.environ.get("STATE_FILE", "state.json"))
@@ -245,6 +246,9 @@ def redeem(s, action_id, code):
             hints = [h for h in ("login", "signin", "cloudflare", "maintenance") if h in (r.text or "").lower()]
             where = f"(no location; page title {title.group(1).strip()[:80]!r}" if title else "(no location"
             where += f"; mentions {', '.join(hints)})" if hints else ")"
+        if where.startswith("http") and not where.startswith(SITE):
+            return "error", (f"HTTP {r.status_code} to {where} — the site moved. Set the SITE_URL "
+                             f"variable to {where.split('/redeem')[0]} and log in there for fresh cookies")
         return "error", f"HTTP {r.status_code} to {where}"
     if r.status_code != 200 or "text/x-component" not in r.headers.get("content-type", ""):
         return "error", f"HTTP {r.status_code}, content-type {r.headers.get('content-type')}"
