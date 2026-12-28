@@ -39,28 +39,37 @@ def build_embed(quest, state):
     Accepting (⚔️) only shows who's on it; anyone can turn in a code, and only the
     first person to turn in a working code gets points."""
     color, prefix, status = STATES[state]
+    active = state in ("open", "live")
     link = f"https://www.tiktok.com/{quest['handle']}/live"
-    fields = [
-        {"name": "📝 รายละเอียดเควส", "value": QUEST_DETAIL, "inline": False},
-        {"name": "สตรีม", "value": f"TikTok · [{quest['handle']}]({link})", "inline": True},
-        {"name": "เวลา", "value": f"{quest['start']:%d/%m %H:%M}–{quest['end']:%H:%M} น.", "inline": True},
-        {"name": "รางวัล", "value": "คนแรกที่ส่งโค้ดที่ใช้ได้ +1 แต้ม", "inline": False},
+    detail = {"name": "📝 รายละเอียดเควส", "value": QUEST_DETAIL, "inline": False}
+    where_when = [
+        {"name": "📺 สตรีม", "value": f"TikTok · [{quest['handle']}]({link})", "inline": True},
+        {"name": "🕘 เวลา", "value": f"{quest['start']:%d/%m %H:%M}–{quest['end']:%H:%M} น.", "inline": True},
     ]
+    reward = {"name": "🎁 รางวัล", "value": "คนแรกที่ส่งโค้ดที่ใช้ได้ +1 แต้ม", "inline": False}
     takers = quest.get("takers") or []
     if takers:
-        fields.append({"name": "⚔️ ผู้รับเควส", "value": ", ".join(takers), "inline": False})
-    elif state in ("open", "live"):
-        fields.append({"name": "⚔️ ผู้รับเควส", "value": "ยังไม่มี · กด ⚔️ ด้านล่างเพื่อรับเควส", "inline": False})
-    if state in ("open", "live"):
+        taker_field = [{"name": f"⚔️ ผู้รับเควส ({len(takers)})", "value": _names(takers), "inline": False}]
+    elif active:
+        taker_field = [{"name": "⚔️ ผู้รับเควส", "value": "ยังไม่มี · กด ⚔️ ด้านล่างเพื่อรับเควส", "inline": False}]
+    else:
+        taker_field = []
+
+    if active:
+        # Story first, then where/when side by side, reward, who's on it
         description = ("กด ⚔️ ด้านล่างเพื่อรับเควส\n"
                        "เจอโค้ดแล้ว? **กดตอบกลับ (Reply) ที่ข้อความนี้** แล้วพิมพ์โค้ดได้เลย")
-    elif state == "done":
-        description = f"เจอโดย **{quest['finder']}** (+{quest['points']} แต้ม)"
-        fields.append({"name": "โค้ด", "value": f"```\n{quest['code']}\n```", "inline": False})
-    elif state == "checking":
-        description = "ไลฟ์จบแล้ว กำลังตรวจสอบโค้ดที่ส่งมา รอสักครู่นะ"
+        fields = [detail, *where_when, reward, *taker_field]
     else:
-        description = "ไลฟ์จบแล้ว ยังไม่มีใครส่งโค้ดมา"
+        # Quest is over: the result goes on top, the (now old) story moves to the bottom
+        fields = [*where_when, *taker_field, reward, detail]
+        if state == "done":
+            description = f"เจอโดย **{quest['finder']}** (+{quest['points']} แต้ม)"  # thank-you stays in the footer
+            fields.insert(0, {"name": "🔑 โค้ด", "value": f"```\n{quest['code']}\n```", "inline": False})
+        elif state == "checking":
+            description = "ไลฟ์จบแล้ว กำลังตรวจสอบโค้ดที่ส่งมา รอสักครู่นะ"
+        else:
+            description = "ไลฟ์จบแล้ว ยังไม่มีใครส่งโค้ดมา"
     return {
         "title": f"{prefix} · {quest['handle']}",
         "url": link,
@@ -70,6 +79,17 @@ def build_embed(quest, state):
         "footer": {"text": f"เควส #{quest['number']} · {status}"},
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+
+
+def _names(names, limit=1024):
+    """Comma list that fits a field value (1024 chars); the rest become '+N'."""
+    shown = []
+    for i, n in enumerate(names):
+        more = f" +{len(names) - i - 1}" if i < len(names) - 1 else ""
+        if len(", ".join(shown + [n])) + len(more) > limit:
+            return ", ".join(shown) + f" +{len(names) - i}"
+        shown.append(n)
+    return ", ".join(shown)
 
 
 THAI_MONTHS = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.",

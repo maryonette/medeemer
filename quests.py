@@ -277,12 +277,23 @@ def collect():
 
 # ---------------------------------------------------------------- finalize
 
+def week_key(now):
+    """ISO week in Bangkok time: weeks run Monday 00:00 to Sunday 23:59."""
+    return now.astimezone(BKK).strftime("%G-W%V")
+
+
+def week_label(now):
+    start = (now.astimezone(BKK) - timedelta(days=now.astimezone(BKK).weekday())).date()
+    end = start + timedelta(days=6)
+    return f"สัปดาห์นี้ ({start.day}/{start.month}–{end.day}/{end.month})"
+
+
 def award(points, author, now):
-    u = points["users"].setdefault(author["id"], {"total": 0, "months": {}})
+    u = points["users"].setdefault(author["id"], {"total": 0, "weeks": {}})
     u.update(name=author["name"], avatar=author["avatar"])
     u["total"] += 1
-    month = now.strftime("%Y-%m")
-    u["months"][month] = u["months"].get(month, 0) + 1
+    weeks = u.setdefault("weeks", {})
+    weeks[week_key(now)] = weeks.get(week_key(now), 0) + 1
 
 
 def resolve(q, verified, now):
@@ -317,7 +328,8 @@ def finalize():
     data = load_json(QUESTS_FILE, {"quests": {}, "next_number": 1})
     points = load_json(POINTS_FILE, {"users": {}})
     verified = load_json(REDEEM_STATE_FILE, {}).get("verified", {})
-    board_dirty = "board_message_id" not in data and bool(points["users"])
+    board_dirty = bool(points["users"]) and ("board_message_id" not in data
+                                             or data.get("board_week") != week_key(now))
 
     for q in data["quests"].values():
         if q["state"] not in ("open", "live", "checking"):
@@ -342,36 +354,82 @@ def finalize():
 
     if board_dirty and webhook():
         update_board(data, points, now)
+        data["board_week"] = week_key(now)
     save_json(POINTS_FILE, points)
     save_json(QUESTS_FILE, data)
 
 
 # ---------------------------------------------------------------- leaderboard image
 
+_FONTS = {}
+_AVATARS = {}      # url -> downloaded RGBA image, or None if the download failed
+_GLYPHS = {}       # char -> True if the board font can draw it
+THAI_MARKS = set(chr(c) for c in [0x0E31, *range(0x0E34, 0x0E3B), *range(0x0E47, 0x0E4F)])
+
+
 def _font(size):
     from PIL import ImageFont
-    for path in FONT_CANDIDATES:
-        if path and Path(path).exists():
-            return ImageFont.truetype(path, size)
-    return ImageFont.load_default()
+    if size not in _FONTS:
+        _FONTS[size] = next((ImageFont.truetype(p, size) for p in FONT_CANDIDATES if p and Path(p).exists()),
+                            None) or ImageFont.load_default()
+    return _FONTS[size]
 
 
-def _avatar(url, size, cache={}):
-    from PIL import Image, ImageDraw
-    if url not in cache:
+def _drawable(text, font):
+    """Drop characters the font has no glyph for (emoji, fancy letters) so they don't show as boxes."""
+    missing = bytes(font.getmask("\U000F0000"))
+    out = []
+    for ch in text:
+        if ch not in _GLYPHS:
+            _GLYPHS[ch] = ch.isspace() or bytes(font.getmask(ch)) != missing
+        if _GLYPHS[ch]:
+            out.append(ch)
+    return " ".join("".join(out).split())
+
+
+def _fit(text, font, max_w):
+    """Shorten text with … to fit max_w px, never splitting a Thai vowel/tone mark from its letter."""
+    if font.getlength(text) <= max_w:
+        return text
+    cut = len(text)
+    while cut > 1:
+        cut -= 1
+        while cut > 1 and text[cut] in THAI_MARKS:
+            cut -= 1
+        short = text[:cut].rstrip() + "…"
+        if font.getlength(short) <= max_w:
+            return short
+    return text[:1] + "…"
+
+
+def _avatar(url, size, label=""):
+    """Round avatar, size px, smooth edge. If the download fails: a solid circle (color from the
+    url + label) with the label's first letter."""
+    from PIL import Image, ImageDraw, ImageOps
+    if url not in _AVATARS:
         try:
-            cache[url] = Image.open(io.BytesIO(requests.get(url, timeout=15).content)).convert("RGBA")
+            _AVATARS[url] = Image.open(io.BytesIO(requests.get(url, timeout=15).content)).convert("RGBA")
         except Exception:
-            cache[url] = Image.new("RGBA", (size, size), (120, 100, 140, 255))
-    img = cache[url].resize((size, size))
-    mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
-    img.putalpha(mask)
+            _AVATARS[url] = None
+    src = _AVATARS[url]
+    if src is not None:
+        img = ImageOps.fit(src, (size, size), Image.Resampling.LANCZOS)
+    else:
+        h = hashlib.md5(f"{url}{label}".encode()).digest()
+        img = Image.new("RGBA", (size, size), (90 + h[0] % 110, 70 + h[1] % 100, 110 + h[2] % 110, 255))
+        letter = next((c for c in _drawable(label, _font(size // 2)) if c.isalnum() and not
+                       "\u0e40" <= c <= "\u0e44"), "")
+        if letter:
+            ImageDraw.Draw(img).text((size / 2, size / 2), letter.upper(), font=_font(size // 2),
+                                     fill=(255, 255, 255), anchor="mm")
+    mask = Image.new("L", (size * 4, size * 4), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
+    img.putalpha(mask.resize((size, size), Image.Resampling.LANCZOS))
     return img
 
 
-def ranking(points, month=None, top=10):
-    rows = [(u["name"], (u["months"].get(month, 0) if month else u["total"]), u["avatar"])
+def ranking(points, week=None, top=10):
+    rows = [(u["name"], (u.get("weeks", {}).get(week, 0) if week else u["total"]), u["avatar"])
             for u in points["users"].values()]
     rows = sorted([r for r in rows if r[1] > 0], key=lambda r: (-r[1], r[0].lower()))[:top]
     out, place, last = [], 0, None
@@ -382,43 +440,121 @@ def ranking(points, month=None, top=10):
     return out
 
 
+BOARD = {  # leaderboard colors
+    "bg": (30, 22, 42), "row": (40, 30, 56), "card": (46, 35, 64), "border": (155, 89, 182),
+    "tab": (73, 45, 93), "tab_text": (214, 188, 240), "name": (246, 242, 252), "name2": (232, 226, 240),
+    "muted": (168, 156, 188), "line": (62, 48, 84), "empty": (70, 56, 92),
+    "gold": (241, 196, 15), "gold2": (243, 204, 54), "unit": (226, 196, 120), "badge_text": (34, 26, 46),
+    1: (241, 196, 15), 2: (199, 205, 212), 3: (214, 138, 64),  # medals
+}
+
+
 def draw_board(points, now):
-    """Two-column leaderboard (this month / all time) as a PNG."""
+    """Leaderboard PNG, "spotlight" layout: a wide THIS WEEK column (top 3 as tinted cards
+    with a medal ring + badge on the avatar, places 4+ as slimmer rows) and a narrow
+    ALL-TIME sidebar list. Laid out in 'units' on a 600-unit-wide canvas and drawn at 2x
+    (1200 px) so it stays sharp on phones."""
     from PIL import Image, ImageDraw
-    W, ROW, PAD = 760, 64, 24
-    month_rows = ranking(points, now.strftime("%Y-%m"))
-    all_rows = ranking(points)
-    H = PAD + 104 + max(len(month_rows), len(all_rows), 1) * ROW + 50
-    img = Image.new("RGB", (W, H), (32, 24, 44))
+    S, W, PAD, GAP = 2, 600, 14, 10
+    TOP_H, ROW_H, ROW_GAP, TAB_H, FOOT_H, SIDE_ROW = 60, 44, 5, 38, 38, 38
+    c = BOARD
+    cw = 340                                   # this week (spotlight)
+    sw = W - 2 * PAD - GAP - cw                # all time (sidebar)
+    week_rows, all_rows = ranking(points, week_key(now)), ranking(points)
+
+    def col_height(rows):
+        return sum((TOP_H if r[0] <= 3 else ROW_H) + ROW_GAP for r in rows) - ROW_GAP if rows else TOP_H
+
+    body_y = PAD + TAB_H + 10
+    side_h = max(len(all_rows), 1) * SIDE_ROW
+    H = body_y + max(col_height(week_rows), side_h) + 14 + FOOT_H
+    img = Image.new("RGB", (W * S, round(H * S)), c["bg"])
     d = ImageDraw.Draw(img)
-    d.rounded_rectangle((0, 0, W - 1, H - 1), 22, outline=(155, 89, 182), width=4)
-    d.text((PAD, PAD), "กระดานผู้ช่วยหาโค้ด", font=_font(34), fill=(240, 220, 255))
-    medal = {1: (241, 196, 15), 2: (189, 195, 199), 3: (205, 127, 50)}
-    f_head, f_name, f_pts, f_small = _font(22), _font(26), _font(24), _font(16)
+
+    def mix(a, b, t):
+        return tuple(round(x + (y - x) * t) for x, y in zip(a, b))
+
+    def box(x0, y0, x1, y1, r, **kw):
+        if "width" in kw:
+            kw["width"] = round(kw["width"] * S)
+        d.rounded_rectangle([round(v * S) for v in (x0, y0, x1, y1)], r * S, **kw)
+
+    def text(x, y, s, size, fill, anchor="lm"):
+        d.text((x * S, y * S), s, font=_font(round(size * S)), fill=fill, anchor=anchor)
+
+    def length(s, size):
+        return _font(round(size * S)).getlength(s) / S
+
+    def name(x, y, s, size, fill, max_w):
+        f = _font(round(size * S))
+        text(x, y, _fit(_drawable(s, f) or "?", f, max_w * S), size, fill)
+
+    def avatar(cx, cy, size, url, label, ring=None):
+        if ring:
+            d.ellipse([round(v * S) for v in (cx - size / 2 - 2.5, cy - size / 2 - 2.5,
+                                              cx + size / 2 + 2.5, cy + size / 2 + 2.5)], fill=ring)
+        a = _avatar(url, round(size * S), label)
+        img.paste(a, (round((cx - size / 2) * S), round((cy - size / 2) * S)), a)
+
+    def score(right, y, pts, size, unit_size, fill):
+        """'12 แต้ม' right-aligned: big number, smaller unit. Returns its width."""
+        uw = length("แต้ม", unit_size)
+        text(right, y + 1, "แต้ม", unit_size, c["unit"], "rm")
+        text(right - uw - 5, y, str(pts), size, fill, "rm")
+        return length(str(pts), size) + 5 + uw
 
     def column(x, title, rows):
-        d.text((x, PAD + 66), title, font=f_head, fill=(200, 170, 230))
+        box(x, PAD, x + cw, PAD + TAB_H, 12, fill=mix(c["bg"], c["gold"], 0.28))
+        text(x + 14, PAD + TAB_H / 2, title, 23, c["tab_text"])
+        y = body_y
         if not rows:
-            d.text((x, PAD + 120), "ยังไม่มีใครได้แต้ม", font=f_name, fill=(170, 160, 185))
-        for i, (place, name, pts, av) in enumerate(rows):
-            y = PAD + 104 + i * ROW
+            box(x, y, x + cw, y + TOP_H, 12, outline=c["empty"], width=1.5)
+            text(x + cw / 2, y + TOP_H / 2, "ยังไม่มีใครได้แต้ม", 21, c["muted"], "mm")
+        for place, who, pts, av in rows:
             if place <= 3:
-                d.ellipse((x, y + 12, x + 30, y + 42), fill=medal[place])
-                d.text((x + 15, y + 27), str(place), font=f_small, fill=(40, 30, 50), anchor="mm")
+                medal, cy = c[place], y + TOP_H / 2
+                box(x, y, x + cw, y + TOP_H, 12, fill=mix(c["card"], medal, 0.16))
+                box(x, y, x + 5, y + TOP_H, 2.5, fill=medal)
+                avatar(x + 38, cy, 42, av, who, ring=medal)
+                d.ellipse([round(v * S) for v in (x + 9, cy + 4, x + 33, cy + 28)], fill=medal,
+                          outline=c["bg"], width=2 * S)
+                text(x + 21, cy + 16, str(place), 16, c["badge_text"], "mm")
+                w = score(x + cw - 12, cy, pts, 30, 17, c["gold"])
+                name(x + 70, cy, who, 27, c["name"], cw - 70 - 12 - w - 8)
+                y += TOP_H + ROW_GAP
             else:
-                d.text((x + 15, y + 27), f"{place}.", font=f_pts, fill=(170, 160, 185), anchor="mm")
-            a = _avatar(av, 46)
-            img.paste(a, (x + 40, y + 4), a)
-            shown = name if len(name) <= 14 else name[:13] + "…"
-            d.text((x + 96, y + 27), shown, font=f_name, fill="white", anchor="lm")
-            d.text((x + 340, y + 27), f"{pts} แต้ม", font=f_pts, fill=(241, 196, 15), anchor="rm")
+                cy = y + ROW_H / 2
+                box(x, y, x + cw, y + ROW_H, 10, fill=c["row"])
+                text(x + 18, cy, str(place), 21, c["muted"], "mm")
+                avatar(x + 50, cy, 30, av, who)
+                w = score(x + cw - 12, cy, pts, 25, 16, c["gold2"])
+                name(x + 72, cy, who, 24, c["name2"], cw - 72 - 12 - w - 8)
+                y += ROW_H + ROW_GAP
 
-    month_label = f"{QC.THAI_MONTHS[now.month - 1]} {now.year}"
-    column(PAD, f"เดือนนี้ ({month_label})", month_rows)
-    column(W // 2 + 6, "ตลอดกาล", all_rows)
-    d.line((W // 2 - 6, PAD + 66, W // 2 - 6, H - 50), fill=(80, 60, 100), width=2)
-    d.text((PAD, H - 34), f"ส่งโค้ดที่ใช้ได้เป็นคนแรกในเควส รับ +1 แต้ม · อัปเดต {now:%d/%m %H:%M}",
-           font=f_small, fill=(160, 150, 175))
+    def sidebar(x, title, rows):
+        box(x, PAD, x + sw, PAD + TAB_H, 12, fill=c["tab"])
+        text(x + 12, PAD + TAB_H / 2, title, 21, c["tab_text"])
+        box(x, body_y, x + sw, body_y + side_h, 12, fill=c["row"])
+        if not rows:
+            text(x + sw / 2, body_y + SIDE_ROW / 2, "ยังไม่มีใครได้แต้ม", 17, c["muted"], "mm")
+        for i, (place, who, pts, av) in enumerate(rows):
+            cy = body_y + i * SIDE_ROW + SIDE_ROW / 2
+            if place <= 3:
+                d.ellipse([round(v * S) for v in (x + 8, cy - 10, x + 28, cy + 10)], fill=c[place])
+                text(x + 18, cy, str(place), 13, c["badge_text"], "mm")
+            else:
+                text(x + 18, cy, str(place), 17, c["muted"], "mm")
+            w = length(str(pts), 20)
+            text(x + sw - 10, cy, str(pts), 20, c["gold"], "rm")
+            name(x + 36, cy, who, 19, c["name2"], sw - 36 - 10 - w - 8)
+
+    column(PAD, week_label(now), week_rows)
+    sidebar(PAD + cw + GAP, "ตลอดกาล", all_rows)
+    box(1, 1, W - 1, H - 1, 16, outline=c["border"], width=2)
+    fy = H - FOOT_H
+    d.line([(PAD * S, round(fy * S)), ((W - PAD) * S, round(fy * S))], fill=c["line"], width=S)
+    text(PAD + 2, fy + FOOT_H / 2, "ส่งโค้ดที่ใช้ได้เป็นคนแรกในเควส รับ +1 แต้ม", 17, c["muted"])
+    text(W - PAD - 2, fy + FOOT_H / 2, f"อัปเดต {now:%d/%m %H:%M}", 17, c["muted"], "rm")
     out = io.BytesIO()
     img.save(out, "PNG")
     return out.getvalue()
@@ -473,7 +609,7 @@ def preview(hook_url):
     users = {}
     for i, (name, month, total) in enumerate([("Pippy", 4, 11), ("Nam", 3, 9), ("Mild", 2, 4),
                                               ("Ploy", 0, 3), ("Boss", 1, 1)]):
-        users[str(i)] = {"name": name, "total": total, "months": {now.strftime("%Y-%m"): month},
+        users[str(i)] = {"name": name, "total": total, "weeks": {week_key(now): month},
                          "avatar": f"https://cdn.discordapp.com/embed/avatars/{i % 6}.png"}
     update_board({}, {"users": users}, now)
     print("Done. Check the test channel.")
