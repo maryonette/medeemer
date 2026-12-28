@@ -235,12 +235,17 @@ def redeem(s, action_id, code):
         timeout=20,
         allow_redirects=False,
     )
-    if r.is_redirect:
+    if 300 <= r.status_code < 400:  # r.is_redirect is False when the Location header is missing
         where = r.headers.get("location", "")
         # A redirect to a sign-in page means this account's session cookie is dead
         if re.search(r"login|signin|sign-in|/auth", where, re.I):
             return "not_logged_in", f"HTTP {r.status_code} to {where}"
-        return "error", f"HTTP {r.status_code} to {where or '(no location)'}"
+        if not where:  # say what the page was, to tell a login page from a site/proxy page
+            title = re.search(r"<title[^>]*>(.*?)</title>", r.text or "", re.I | re.S)
+            hints = [h for h in ("login", "signin", "cloudflare", "maintenance") if h in (r.text or "").lower()]
+            where = f"(no location; page title {title.group(1).strip()[:80]!r}" if title else "(no location"
+            where += f"; mentions {', '.join(hints)})" if hints else ")"
+        return "error", f"HTTP {r.status_code} to {where}"
     if r.status_code != 200 or "text/x-component" not in r.headers.get("content-type", ""):
         return "error", f"HTTP {r.status_code}, content-type {r.headers.get('content-type')}"
 
