@@ -371,10 +371,7 @@ def schedule_notices(messages, state, now):
                 handle = (re.search(r"tiktok\.com/(@[\w.\-]+)", u) or [None, "?"])[1]
                 def tiktok_notice(_msg, handle=handle, win=win):
                     codes_alert(f"👀 TikTok {handle} · can't check automatically, watch it yourself · {win}")
-                    # <link> keeps it clickable/copyable without Discord's big preview box
-                    _post(f"TikTok live: {handle} · {win} · วอนขอแอดมินเนตทำงานที\n"
-                          f"<https://www.tiktok.com/{handle}/live>",
-                          "FRIENDS_WEBHOOK")
+                    # The friend channel gets a quest card for this stream instead (quests.py)
                 once(f"tiktok:{u}", tiktok_notice, "")
         if known and not window:
             once("notime", alert, f"Couldn't read a time in schedule post by {who} ({when}), "

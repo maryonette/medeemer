@@ -114,6 +114,8 @@ jobs:
     needs: fetch
     if: always()
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # saves quest data (quests.json, points.json) on the "data" branch
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -137,6 +139,26 @@ jobs:
         with:
           name: new-codes-${{ github.run_id }}
 
+      # Quest data lives on its own "data" branch, so main never changes under you
+      - name: Get quest data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          URL="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          git clone -q --depth 1 --branch data "$URL" data 2>/dev/null || {
+            rm -rf data && mkdir data && cd data && git init -q && git checkout -q -b data && git remote add origin "$URL"; }
+
+      # TikTok quests, part 1: new cards, takers, turn-ins handed to the redeemer
+      - name: Quests (collect)
+        continue-on-error: true
+        env:
+          DISCORD_AUTH: ${{ secrets.DISCORD_AUTH }}
+          DISCORD_SCHEDULE_CHANNEL_ID: ${{ secrets.DISCORD_SCHEDULE_CHANNEL_ID }}
+          FRIENDS_CHANNEL_ID: ${{ secrets.FRIENDS_CHANNEL_ID }}
+          FRIENDS_WEBHOOK: ${{ secrets.FRIENDS_WEBHOOK }}
+          PAUSE_REDEEM: ${{ vars.PAUSE_REDEEM || secrets.PAUSE_REDEEM }}
+        run: python quests.py collect
+
       - name: Run redeemer
         env:
           DISCORD_AUTH: ${{ secrets.DISCORD_AUTH }}
@@ -151,6 +173,27 @@ jobs:
           # variables -> Actions -> Variables (or Secrets) -> PAUSE_REDEEM = true. Delete it to resume.
           PAUSE_REDEEM: ${{ vars.PAUSE_REDEEM || secrets.PAUSE_REDEEM }}
         run: python redeemer.py
+
+      # TikTok quests, part 2: read the site's answers, award points, update cards + leaderboard
+      - name: Quests (finalize)
+        if: always()
+        continue-on-error: true
+        env:
+          DISCORD_AUTH: ${{ secrets.DISCORD_AUTH }}
+          FRIENDS_CHANNEL_ID: ${{ secrets.FRIENDS_CHANNEL_ID }}
+          FRIENDS_WEBHOOK: ${{ secrets.FRIENDS_WEBHOOK }}
+          PAUSE_REDEEM: ${{ vars.PAUSE_REDEEM || secrets.PAUSE_REDEEM }}
+          QUEST_FONT: fonts/Loma-Bold.otf
+        run: python quests.py finalize
+
+      - name: Save quest data
+        if: always()
+        run: |
+          cd data 2>/dev/null && [ -d .git ] || exit 0
+          git add -A
+          git diff --cached --quiet && exit 0
+          git -c user.name="quest-bot" -c user.email="quest-bot@users.noreply.github.com" commit -qm "Quest data $(date -u +%FT%TZ)"
+          git push -q origin data
 
       # Save state even if the run failed, so progress isn't lost
       - uses: actions/cache/save@v4

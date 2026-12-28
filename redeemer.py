@@ -336,7 +336,8 @@ def main():
                 continue  # already answered (resent by the fetcher)
             if not tried_everywhere(c) and c not in queued:
                 state["pending"].append({"code": c, "posted": f["found_at"], "source": f.get("source", "stream"),
-                                         "kind": f.get("kind", ""), "verify": bool(f.get("verify")), "done": {}})
+                                         "kind": f.get("kind", ""), "verify": bool(f.get("verify")),
+                                         "quest": f.get("quest"), "done": {}})
                 queued.add(c)
 
     # Drop queued codes that have gotten too old
@@ -402,6 +403,10 @@ def main():
                 alert(f"✅ Account `{n}` is logged in again.")
 
             item["done"][n] = status
+            # Remember the site's answer for every code (quests and the fetcher read this).
+            # A working answer is never overwritten by a later failure.
+            if state["verified"].get(code) not in ("success", "already_used"):
+                state["verified"][code] = status
             state["tried"][n].append(code)
             parts.append((n, status, detail))
 
@@ -432,6 +437,8 @@ def main():
 
 
 def share_with_friends(item, state):
+    if item.get("quest"):
+        return  # quest codes are shown on the quest card itself
     """Post a code to the friend group once it's known to work:
     success or 'already used' on at least one account. Never expired/invalid ones."""
     code = item["code"]
@@ -507,6 +514,8 @@ def pass_through(state):
         state["last_message_id"] = messages[-1]["id"]
     if STREAM_CODES_FILE.exists():
         for f in json.loads(STREAM_CODES_FILE.read_text(encoding="utf-8")):
+            if f.get("quest"):
+                continue  # quest turn-ins can't be checked while paused; quests.py handles them
             if f.get("verify") and state["verified"].get(f["code"]) not in (None, "success", "already_used"):
                 continue  # the site already said it's not a code
             post_to_friends(f["code"], f.get("source", "stream"), state)
