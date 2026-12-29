@@ -16,15 +16,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - run: pip install -r requirements.txt
 
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v5
         with:
           path: |
             fetch_state.json
@@ -34,7 +34,7 @@ jobs:
 
       # Redeemer's memory (read only): tells the fetcher which codes it sent to
       # verify turned out real, so it can stop checking that stream
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v5
         with:
           path: state.json
           key: redeem-state-${{ github.run_id }}
@@ -81,8 +81,14 @@ jobs:
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
         run: python fetcher.py
 
+      # Always hand over a file (empty list when no codes), so the redeem job never
+      # warns "Artifact not found"
+      - name: Make sure new_codes.json exists
+        if: always()
+        run: test -f new_codes.json || echo "[]" > new_codes.json
+
       # Confirmed codes for the redeem job
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: new-codes-${{ github.run_id }}
@@ -91,7 +97,7 @@ jobs:
           retention-days: 1
 
       # Images + raw recognized text from every check, for reviewing later
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always() && steps.plan.outputs.active == 'true'
         with:
           name: fetch-logs-${{ github.run_id }}
@@ -100,7 +106,7 @@ jobs:
           retention-days: 14
 
       # Always saved, so one-time notices stay one-time
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@v5
         if: always()
         with:
           path: |
@@ -118,23 +124,23 @@ jobs:
       contents: write   # saves quest data (quests.json, points.json) on the "data" branch
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - run: pip install -r requirements.txt
 
       # Restore state.json (last message seen + codes tried per account)
-      - uses: actions/cache/restore@v4
+      - uses: actions/cache/restore@v5
         with:
           path: state.json
           key: redeem-state-${{ github.run_id }}
           restore-keys: redeem-state-
 
       # Confirmed stream codes from the fetch job (missing when none were found)
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         continue-on-error: true
         with:
           name: new-codes-${{ github.run_id }}
@@ -197,7 +203,7 @@ jobs:
           git push -q origin data
 
       # Save state even if the run failed, so progress isn't lost
-      - uses: actions/cache/save@v4
+      - uses: actions/cache/save@v5
         if: always()
         with:
           path: state.json
