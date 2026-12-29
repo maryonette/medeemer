@@ -479,10 +479,10 @@ def main():
 
 
 def share_with_friends(item, state):
-    if item.get("quest"):
-        return  # quest codes are shown on the quest card itself
     """Post a code to the friend group once it's known to work:
     success or 'already used' on at least one account. Never expired/invalid ones."""
+    if item.get("quest"):
+        return  # quest codes are shown on the quest card itself
     code = item["code"]
     if item.get("source", "discord") == "discord":
         return  # codes from the Discord code channel aren't reposted; stream codes only
@@ -498,23 +498,41 @@ def post_to_friends(code, src, state):
     plus a box with the code in a code block and where it came from."""
     if code in state["friends_sent"]:
         return
-    state["friends_sent"] = (state["friends_sent"] + [code])[-500:]
     where = "Discord" if src == "discord" else (
         f"{src.split(' ', 1)[1]} ({src.split(' ', 1)[0].capitalize()})" if " " in src else src)
     # Message text = the code only, so "Copy Text" copies just the code.
     # Where it came from goes in a small embed underneath (not copied).
     print(f"friends: {code} · {where}")
     hook = env("FRIENDS_WEBHOOK", required=False)
-    if hook:
+    if not hook:
+        print("FRIENDS_WEBHOOK not set, friend post skipped")
+        return
+    # Both ways to copy: message text = plain code (Copy Text gives just the code),
+    # box underneath = the code in a code block + where it came from.
+    body = {"content": code,
+            "embeds": [{"description": f"```\n{code}\n```\n{where}", "color": 0xF5A623}]}
+    problem = None
+    for attempt in range(2):
         try:
-            # Both ways to copy: message text = plain code (Copy Text gives just the code),
-            # box underneath = the code in a code block + where it came from.
-            requests.post(hook, json={"content": code,
-                                      "embeds": [{"description": f"```\n{code}\n```\n{where}",
-                                                  "color": 0xF5A623}]},
-                          timeout=15)
+            r = requests.post(hook, json=body, timeout=15)
         except requests.RequestException as e:
-            print(f"Friends post failed: {e}")
+            problem = type(e).__name__
+            continue
+        if r.ok:
+            state["friends_sent"] = (state["friends_sent"] + [code])[-500:]
+            return
+        problem = f"HTTP {r.status_code}: {r.text[:200]}"
+        if r.status_code == 429 and attempt == 0:  # Discord rate limit: wait as told, try once more
+            try:
+                time.sleep(min(float(r.json().get("retry_after", 2)), 10))
+            except ValueError:
+                time.sleep(2)
+            continue
+        break
+    # requests doesn't raise on 4xx/5xx, so a deleted/bad webhook used to fail silently
+    print(f"Friends post failed: {problem}")
+    alert(f"⚠️ Could not post `{code}` to the friend channel ({problem}). Post it by hand; "
+          f"if it says 404/401, the FRIENDS_WEBHOOK URL is wrong or the webhook was deleted.")
 
 
 MARKS = {
