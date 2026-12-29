@@ -212,12 +212,23 @@ def make_site_session(cookie):
     return s
 
 
+def get_page(s, url, tries=2):
+    """GET with a long timeout and one retry; the site is slow at times."""
+    for i in range(tries):
+        try:
+            return s.get(url, timeout=45).text
+        except requests.RequestException:
+            if i == tries - 1:
+                raise
+            time.sleep(15)
+
+
 def find_action_id(s):
     """The redeemCode action ID changes on every site update, so look it up each run."""
-    html = s.get(f"{SITE}/redeem", timeout=20).text
+    html = get_page(s, f"{SITE}/redeem")
     chunks = sorted(set(re.findall(r"/_next/static/chunks/[\w.\-]+\.js", html)))
     for path in chunks:
-        js = s.get(SITE + path, timeout=20).text
+        js = get_page(s, SITE + path)
         m = re.search(r'createServerReference\)\("([0-9a-f]+)"[^)]*"redeemCode"', js)
         if m:
             return m.group(1)
@@ -233,7 +244,7 @@ def redeem(s, action_id, code):
         f"{SITE}/redeem",
         headers={"Next-Action": action_id, "Accept": "text/x-component"},
         files=files,
-        timeout=20,
+        timeout=45,
         allow_redirects=False,
     )
     if 300 <= r.status_code < 400:  # r.is_redirect is False when the Location header is missing
@@ -364,7 +375,20 @@ def main():
 
     # 3. Redeem a few codes, on each account, slowly
     sessions = {n: make_site_session(c) for n, c in accounts}
-    action_id = find_action_id(sessions[names[0]])
+    try:
+        action_id = find_action_id(sessions[names[0]])
+    except requests.RequestException as e:
+        # Site down or not answering: keep every code queued, alert once per outage
+        down = state.get("site_down_since")
+        if not down:
+            state["site_down_since"] = datetime.now(timezone.utc).isoformat()
+            alert(f"⚠️ {SITE} is not answering ({type(e).__name__}). Codes stay queued and are retried "
+                  f"every run. You'll get one more message when it works again.")
+        save_state(state)
+        print(f"Site not answering: {e}")
+        return
+    if state.pop("site_down_since", None):
+        alert(f"✅ {SITE} answers again. Redeeming queued codes now.")
     if not action_id:
         save_state(state)
         alert("Could not find the redeemCode action ID. Site changed or the first account's login expired.")
@@ -389,7 +413,10 @@ def main():
             if attempts:
                 time.sleep(random.uniform(*GAP_SECONDS))
             attempts += 1
-            status, detail = redeem(sessions[n], action_id, code)
+            try:
+                status, detail = redeem(sessions[n], action_id, code)
+            except requests.RequestException as e:
+                status, detail = "error", f"{type(e).__name__}, site did not answer"
             print(f"{code} [{n}]: {status} {detail}")
 
             if status == "unknown":
