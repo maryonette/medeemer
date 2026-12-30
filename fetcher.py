@@ -161,8 +161,12 @@ def monitor(text, image_bytes=None, filename="preview.jpg"):
         print(f"Monitor post failed: {e}")
 
 
+LAST_CHECK = {}  # stream key -> this run's check record (for the waiting-streams summary)
+
+
 def log_check(record, image_bytes=None):
     """Append one check to fetch_logs/log.jsonl and save its image next to it."""
+    LAST_CHECK[record["key"]] = record
     LOG_DIR.mkdir(exist_ok=True)
     if image_bytes:
         name = f"{record['platform']}_{record['id']}_{datetime.now(BKK):%Y%m%d_%H%M%S}.jpg"
@@ -170,6 +174,53 @@ def log_check(record, image_bytes=None):
         record["image_file"] = name
     with open(LOG_DIR / "log.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def update_summary(waiting, state, now):
+    """One message at the bottom of the monitor channel listing streams still waiting for a
+    code. Reposted (old one deleted) every run while any are waiting; when none are left
+    it becomes a single "none waiting" message that stays until the next stream starts."""
+    hook = env("MONITOR_WEBHOOK", required=False)
+    if not hook:
+        return
+    old = state.get("_summary") or {}
+    if not waiting and old.get("empty"):
+        return  # already says nothing is waiting
+    if waiting:
+        lines = []
+        for s, st in waiting:
+            rec = LAST_CHECK.get(s["key"]) or {}
+            if now < s["start"]:
+                how = "not started yet"
+            elif not rec:
+                how = "waiting for first check"
+            elif rec.get("status") == "offline":
+                how = "not live yet"
+            elif st.get("verifying"):
+                how = f"testing {len(st['verifying'])} guess(es)"
+            elif rec.get("decision") == "no screen":
+                how = "live, can't see screen"
+            else:
+                how = "live, no code yet"
+            lines.append(f"• **{label(dict(s, channel=st.get('channel')))}** ({s['platform'].replace('youtube', 'YouTube').replace('twitch', 'Twitch')})"
+                         f" · {s['start']:%H:%M}–{s['end']:%H:%M} · {how} · [open]({s['url']})")
+        embed = {"title": f"⏳ Streams waiting for a code ({len(waiting)})",
+                 "description": "\n".join(lines)[:4000], "color": 0xE67E22,
+                 "footer": {"text": f"Updated {now:%d/%m %H:%M}"}}
+    else:
+        embed = {"title": "✅ No streams waiting for a code", "color": 0x2ECC71,
+                 "footer": {"text": f"Updated {now:%d/%m %H:%M}"}}
+    try:
+        if old.get("id"):
+            requests.delete(f"{hook}/messages/{old['id']}", timeout=15)
+        r = requests.post(hook, params={"wait": "true"}, json={"embeds": [embed]}, timeout=15)
+        if r.ok:
+            state["_summary"] = {"id": r.json()["id"], "empty": not waiting}
+        else:
+            print(f"Summary post failed: HTTP {r.status_code}")
+            state.pop("_summary", None)
+    except (requests.RequestException, ValueError, KeyError) as e:
+        print(f"Summary post failed: {e}")
 
 
 # ---------------------------------------------------------------- schedule
@@ -806,11 +857,30 @@ def stream_info(s):
             f"window {s['start']:%d/%m %H:%M}-{s['end']:%H:%M}")
 
 
+def youtube_channel_name(video_id):
+    """Channel display name for a YouTube video (oEmbed, no key needed), or None."""
+    try:
+        r = requests.get("https://www.youtube.com/oembed", timeout=15,
+                         params={"url": f"https://www.youtube.com/watch?v={video_id}", "format": "json"})
+        if r.ok:
+            return (r.json().get("author_name") or "").strip() or None
+    except (requests.RequestException, ValueError):
+        pass
+    return None
+
+
+def label(s):
+    """Name shown to people: Twitch login, YouTube channel name (not a video ID or URL)."""
+    if s["platform"] == "youtube":
+        return s.get("channel") or s.get("name") or s["id"]
+    return s["id"]
+
+
 def record_found(code, s, kind, confirmed=False, verify=False):
     if confirmed or verify:
         queue = load_json(NEW_CODES_FILE, [])
         queue.append({"code": code, "found_at": datetime.now(BKK).isoformat(),
-                      "source": f"{s['platform']} {s['id']}", "kind": kind, "verify": verify})
+                      "source": f"{s['platform']} {label(s)}", "kind": kind, "verify": verify})
         save_json(NEW_CODES_FILE, queue)
     found = load_json(FOUND_FILE, [])
     found.append({"code": code, "stream": s["url"], "platform": s["platform"],
@@ -889,7 +959,9 @@ def check_stream(s, st):
            "schedule_posted_at": s["posted_at"].isoformat(timespec="seconds"),
            "schedule_posted_by": s["posted_by"],
            "window_start": s["start"].isoformat(), "window_end": s["end"].isoformat()}
-    tag = f"{s['platform']} {s['id']}"
+    if st.get("channel"):
+        s = dict(s, channel=st["channel"])
+    tag = f"{s['platform']} {label(s)}"
 
     confirmed = verification_results(st)
     if confirmed:
@@ -904,7 +976,7 @@ def check_stream(s, st):
         queue = load_json(NEW_CODES_FILE, [])
         if not any(q["code"] == code for q in queue):
             queue.append({"code": code, "found_at": datetime.now(BKK).isoformat(),
-                          "source": f"{s['platform']} {s['id']}", "kind": "verify (resent)", "verify": True})
+                          "source": f"{s['platform']} {label(s)}", "kind": "verify (resent)", "verify": True})
             save_json(NEW_CODES_FILE, queue)
 
     if s["platform"] == "youtube" and is_channel_ref(s["id"]):
@@ -922,7 +994,13 @@ def check_stream(s, st):
             return
         st["video_id"] = vid
         s = dict(s, id=vid, name=s["id"])  # the rest works on the video; keep the channel name
-        tag = f"youtube {rec['id']}"
+
+    if s["platform"] == "youtube" and not st.get("channel"):
+        name = youtube_channel_name(s["id"])
+        if name:
+            st["channel"] = name
+            s = dict(s, channel=name)
+    tag = f"{s['platform']} {label(s)}"
 
     img, status = get_image(s)
     rec["status"] = status
@@ -1108,6 +1186,8 @@ def main():
     todo = [s for s in active_streams(streams, now) if not state.get(s["key"], {}).get("done")]
 
     if plan_only:
+        if not todo:
+            update_summary([], state, now)  # last stream finished: say nothing is waiting
         save_json(STATE_FILE, state)  # keeps the "already notified" list
         active = "true" if todo else "false"
         print(f"active={active} ({len(todo)} stream(s))")
@@ -1123,9 +1203,12 @@ def main():
         except Exception as e:  # one bad stream shouldn't stop the others
             print(f"{s['key']}: error {e!r}")
 
+    waiting = [(s, state[s["key"]]) for s in todo if not state[s["key"]].get("done")]
+    update_summary(waiting, state, now)
+
     # forget streams that ended over a day ago
     cutoff = now - timedelta(days=1)
-    keep = {s["key"] for s in streams if s["end"] > cutoff} | {"_notified"}
+    keep = {s["key"] for s in streams if s["end"] > cutoff} | {"_notified", "_summary"}
     state = {k: v for k, v in state.items() if k in keep}
     save_json(STATE_FILE, state)
 

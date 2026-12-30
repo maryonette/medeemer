@@ -493,13 +493,16 @@ def share_with_friends(item, state):
     post_to_friends(code, item.get("source", "discord"), state)
 
 
+PLATFORM_NAMES = {"youtube": "YouTube", "twitch": "Twitch", "tiktok": "TikTok"}
+
+
 def post_to_friends(code, src, state):
     """Post a code to the friend group channel once: plain code as the message text,
     plus a box with the code in a code block and where it came from."""
     if code in state["friends_sent"]:
         return
     where = "Discord" if src == "discord" else (
-        f"{src.split(' ', 1)[1]} ({src.split(' ', 1)[0].capitalize()})" if " " in src else src)
+        f"{src.split(' ', 1)[1]} ({PLATFORM_NAMES.get(src.split(' ', 1)[0], src.split(' ', 1)[0].capitalize())})" if " " in src else src)
     # Message text = the code only, so "Copy Text" copies just the code.
     # Where it came from goes in a small embed underneath (not copied).
     print(f"friends: {code} · {where}")
