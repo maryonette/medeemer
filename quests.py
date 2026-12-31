@@ -47,6 +47,7 @@ QUESTS_FILE = DATA_DIR / "quests.json"
 POINTS_FILE = DATA_DIR / "points.json"
 NEW_CODES_FILE = Path(os.environ.get("NEW_CODES_FILE", "new_codes.json"))
 REDEEM_STATE_FILE = Path(os.environ.get("REDEEM_STATE_FILE", "state.json"))
+AWARDS_FILE = Path(os.environ.get("AWARDS_FILE", "discord_awards.json"))  # from redeemer.py
 
 SWORD, CHECK, CROSS = "⚔️", "✅", "❌"
 GRACE = timedelta(minutes=30)          # replies still count this long after the window
@@ -351,6 +352,18 @@ def finalize():
             stuck = now > dt(q["end"]) + timedelta(hours=24)  # never left waiting forever
             q["state"] = "checking" if pending and not paused() and not stuck else "ended"
         sync_card(q)
+
+    # Working codes from the Discord code channel: +1 for whoever posted the code first
+    done = data.setdefault("discord_awarded", [])
+    for a in load_json(AWARDS_FILE, []):
+        if a["code"].lower() in done:
+            continue
+        f = a["finder"]
+        award(points, {"id": f["id"], "name": name_of(f), "avatar": avatar_of(f)}, now)
+        done.append(a["code"].lower())
+        board_dirty = True
+        print(f"Code channel point: {name_of(f)} for {a['code']}")
+    data["discord_awarded"] = done[-1000:]
 
     if board_dirty and webhook():
         update_board(data, points, now)

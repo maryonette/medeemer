@@ -56,6 +56,8 @@ DISCORD_API = "https://discord.com/api/v10"
 BKK = timezone(timedelta(hours=7))
 STATE_FILE = Path(os.environ.get("STATE_FILE", "state.json"))
 STREAM_CODES_FILE = Path(os.environ.get("STREAM_CODES_FILE", "new_codes.json"))
+# First poster of a working code-channel code gets a leaderboard point (quests.py finalize adds it)
+AWARDS_FILE = Path(os.environ.get("AWARDS_FILE", "discord_awards.json"))
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
@@ -351,7 +353,11 @@ def main():
                 continue
             for c in extract_codes(m.get("content", "")):
                 if not tried_everywhere(c) and c not in queued:
-                    state["pending"].append({"code": c, "posted": m["timestamp"], "source": "discord", "done": {}})
+                    a = m.get("author") or {}
+                    finder = {k: a.get(k) for k in ("id", "username", "global_name", "avatar")}
+                    state["pending"].append({"code": c, "posted": m["timestamp"], "source": "discord",
+                                             "done": {}, "finder": finder if a.get("id") else None,
+                                             "msg_id": m["id"]})
                     queued.add(c)
 
     # 2. Confirmed stream codes from the fetcher
@@ -467,6 +473,7 @@ def main():
                     break
 
         share_with_friends(item, state)
+        award_finder(item)
         if all(n in item["done"] for n in names):
             state["pending"].remove(item)
         if parts:
@@ -476,6 +483,37 @@ def main():
     report(results, state)
     if len(broken) == len(names):
         sys.exit(1)
+
+
+def award_finder(item):
+    """Code-channel code that works (success / already used on any account): its first poster
+    earns a point. Handed to quests.py through AWARDS_FILE, once per code."""
+    if not item.get("finder") or item.get("awarded"):
+        return
+    if not any(v in ("success", "already_used") for v in item["done"].values()):
+        return
+    item["awarded"] = True
+    awards = json.loads(AWARDS_FILE.read_text(encoding="utf-8")) if AWARDS_FILE.exists() else []
+    awards.append({"code": item["code"], "finder": item["finder"],
+                   "at": datetime.now(timezone.utc).isoformat()})
+    AWARDS_FILE.write_text(json.dumps(awards, ensure_ascii=False), encoding="utf-8")
+    print(f"point: {item['code']} first posted by {item['finder'].get('username')}")
+    if item.get("msg_id"):
+        react_ok(item["msg_id"])
+
+
+def react_ok(message_id):
+    """✅ on the code-channel post, so the poster sees their code worked."""
+    try:
+        r = requests.put(f"{DISCORD_API}/channels/{env('DISCORD_CHANNEL_ID')}/messages/{message_id}"
+                         f"/reactions/%E2%9C%85/@me",
+                         headers={"Authorization": env("DISCORD_AUTH"), "User-Agent": USER_AGENT},
+                         timeout=15)
+        if r.status_code >= 300:
+            # 403 = the account may not add reactions in that channel
+            print(f"Reaction failed: HTTP {r.status_code} {r.text[:120]}")
+    except requests.RequestException as e:
+        print(f"Reaction failed: {e}")
 
 
 def share_with_friends(item, state):
