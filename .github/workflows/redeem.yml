@@ -190,6 +190,8 @@ jobs:
           FRIENDS_CHANNEL_ID: ${{ secrets.FRIENDS_CHANNEL_ID }}
           FRIENDS_WEBHOOK: ${{ secrets.FRIENDS_WEBHOOK }}
           PAUSE_REDEEM: ${{ vars.PAUSE_REDEEM || secrets.PAUSE_REDEEM }}
+          # Names or IDs kept off the leaderboard (comma-separated); their codes are still redeemed
+          NO_POINTS: ${{ vars.NO_POINTS || secrets.NO_POINTS }}
           QUEST_FONT: fonts/Loma-Bold.otf
           BOARD_FONT: ${{ secrets.BOARD_FONT }}  # leaderboard font; without it Loma is used
         run: python quests.py finalize

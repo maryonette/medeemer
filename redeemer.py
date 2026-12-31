@@ -348,17 +348,26 @@ def main():
     if first_run:
         alert("TailsTopia redeemer started. Watching for new codes from now on (old posts skipped).")
     else:
+        # Codes a webhook/bot/ignored account showed first: nobody earns a point by repeating them
+        no_credit = state.setdefault("no_credit", [])
         for m in messages:
+            a = m.get("author") or {}
+            if is_ignored(m) or a.get("bot"):
+                text = " ".join([m.get("content", "")] + [f"{e.get('title') or ''} {e.get('description') or ''}"
+                                                          for e in m.get("embeds") or []])
+                no_credit += [c.lower() for c in extract_codes(text)]
             if age_hours(m["timestamp"]) > MAX_AGE_HOURS or is_ignored(m):
                 continue
             for c in extract_codes(m.get("content", "")):
                 if not tried_everywhere(c) and c not in queued:
-                    a = m.get("author") or {}
                     finder = {k: a.get(k) for k in ("id", "username", "global_name", "avatar")}
+                    if c.lower() in no_credit:
+                        finder = {}
                     state["pending"].append({"code": c, "posted": m["timestamp"], "source": "discord",
                                              "done": {}, "finder": finder if a.get("id") else None,
                                              "msg_id": m["id"]})
                     queued.add(c)
+        state["no_credit"] = no_credit[-1000:]
 
     # 2. Confirmed stream codes from the fetcher
     if STREAM_CODES_FILE.exists():

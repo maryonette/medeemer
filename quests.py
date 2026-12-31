@@ -329,6 +329,25 @@ def resolve(q, verified, now):
     return None
 
 
+def no_points(user_id, u, me):
+    """Why this account can't be on the leaderboard, or None if it's a real person.
+    A real person is looked up once and then remembered (u["person"])."""
+    listed = {x.strip().lower() for x in os.environ.get("NO_POINTS", "").split(",") if x.strip()}
+    if listed & {str(user_id), str(u.get("name", "")).lower()}:
+        return "on the NO_POINTS list"
+    if user_id == me:
+        return "the bot's own account"
+    if not u.get("person"):
+        r = user_api("GET", f"/users/{user_id}")
+        if r is not None and r.status_code == 404:
+            return "a webhook"
+        if r is not None and r.ok:
+            if r.json().get("bot"):
+                return "a bot"
+            u["person"] = True
+    return None
+
+
 def finalize():
     now = datetime.now(BKK)
     data = load_json(QUESTS_FILE, {"quests": {}, "next_number": 1})
@@ -370,6 +389,17 @@ def finalize():
         board_dirty = True
         print(f"Code channel point: {name_of(f)} for {a['code']}")
     data["discord_awarded"] = done[-1000:]
+
+    # Only people keep points: drop webhooks, bots, the bot's own account and NO_POINTS names
+    if points["users"]:
+        me_r = user_api("GET", "/users/@me")
+        me = me_r.json().get("id") if me_r is not None and me_r.ok else None
+        for uid, u in list(points["users"].items()):
+            why = no_points(uid, u, me)
+            if why:
+                del points["users"][uid]
+                board_dirty = True
+                print(f"Removed from the leaderboard: {u.get('name')} ({why})")
 
     if board_dirty and webhook():
         update_board(data, points, now)
