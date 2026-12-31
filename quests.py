@@ -25,7 +25,9 @@ Environment:
 """
 
 import hashlib
+import base64
 import io
+import lzma
 import json
 import os
 import re
@@ -56,6 +58,9 @@ OK = ("success", "already_used")
 CODE_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{4,20}(?![A-Za-z0-9])")
 NOT_CODES = {"tiktok", "twitch", "youtube", "live", "code", "codes", "link", "found", "here",
              "this", "that", "thanks", "lol", "haha", "555", "5555"}
+# The board font (2005_iannnnnGMO) is "all rights reserved", so it's never committed: Actions
+# gets it from the BOARD_FONT secret (xz + base64), your PC from fonts/private/ (gitignored).
+PRIVATE_FONT = Path(__file__).with_name("fonts") / "private" / "board.ttf"
 FONT_CANDIDATES = [
     os.environ.get("QUEST_FONT", ""),
     str(Path(__file__).with_name("fonts") / "Loma-Bold.otf"),
@@ -330,7 +335,8 @@ def finalize():
     points = load_json(POINTS_FILE, {"users": {}})
     verified = load_json(REDEEM_STATE_FILE, {}).get("verified", {})
     board_dirty = bool(points["users"]) and ("board_message_id" not in data
-                                             or data.get("board_week") != week_key(now))
+                                             or data.get("board_week") != week_key(now)
+                                             or data.get("board_style") != board_style())
 
     for q in data["quests"].values():
         if q["state"] not in ("open", "live", "checking"):
@@ -367,7 +373,7 @@ def finalize():
 
     if board_dirty and webhook():
         update_board(data, points, now)
-        data["board_week"] = week_key(now)
+        data["board_week"], data["board_style"] = week_key(now), board_style()
     save_json(POINTS_FILE, points)
     save_json(QUESTS_FILE, data)
 
@@ -380,11 +386,39 @@ _GLYPHS = {}       # char -> True if the board font can draw it
 THAI_MARKS = set(chr(c) for c in [0x0E31, *range(0x0E34, 0x0E3B), *range(0x0E47, 0x0E4F)])
 
 
+_PRIVATE = []  # [font bytes or None], loaded once
+PRIVATE_SCALE = 1.5  # this font draws small for its size
+
+
+def _private_font():
+    """Bytes of the private board font, or None (then the bundled Loma is used)."""
+    if not _PRIVATE:
+        data = None
+        try:
+            secret = "".join(os.environ.get("BOARD_FONT", "").split())
+            if secret:
+                data = lzma.decompress(base64.b64decode(secret))
+            elif PRIVATE_FONT.exists():
+                data = PRIVATE_FONT.read_bytes()
+            if data:
+                from PIL import ImageFont
+                ImageFont.truetype(io.BytesIO(data), 20)  # readable?
+        except Exception as e:
+            print(f"Board font unusable, using the default one: {type(e).__name__}")
+            data = None
+        _PRIVATE.append(data)
+    return _PRIVATE[0]
+
+
 def _font(size):
     from PIL import ImageFont
     if size not in _FONTS:
-        _FONTS[size] = next((ImageFont.truetype(p, size) for p in FONT_CANDIDATES if p and Path(p).exists()),
-                            None) or ImageFont.load_default()
+        data = _private_font()
+        if data:
+            _FONTS[size] = ImageFont.truetype(io.BytesIO(data), round(size * PRIVATE_SCALE))
+        else:
+            _FONTS[size] = next((ImageFont.truetype(p, size) for p in FONT_CANDIDATES if p and Path(p).exists()),
+                                None) or ImageFont.load_default()
     return _FONTS[size]
 
 
@@ -453,47 +487,103 @@ def ranking(points, week=None, top=10):
     return out
 
 
-BOARD = {  # leaderboard colors
-    "bg": (30, 22, 42), "row": (40, 30, 56), "card": (46, 35, 64), "border": (155, 89, 182),
-    "tab": (73, 45, 93), "tab_text": (214, 188, 240), "name": (246, 242, 252), "name2": (232, 226, 240),
-    "muted": (168, 156, 188), "line": (62, 48, 84), "empty": (70, 56, 92),
-    "gold": (241, 196, 15), "gold2": (243, 204, 54), "unit": (226, 196, 120), "badge_text": (34, 26, 46),
-    1: (241, 196, 15), 2: (199, 205, 212), 3: (214, 138, 64),  # medals
+BOARD_STYLE = 3  # raise after changing the look: the posted board is then redrawn on the next run
+BOARD = {  # leaderboard colors: storybook clockwork (plum backdrop, red cover, cream paper)
+    "bg": (62, 26, 44), "red": (201, 64, 80), "red_dark": (160, 44, 62), "gold": (222, 172, 88),
+    "brass": (176, 136, 88), "brass_dark": (134, 98, 62), "blue": (34, 116, 152), "dots": (112, 172, 196),
+    "paper": (248, 240, 229), "edge": (255, 251, 244), "tan": (221, 193, 164), "row": (241, 229, 213),
+    "ink": (62, 26, 44), "muted": (128, 96, 88), "points": (178, 44, 64), "on_color": (255, 246, 232),
+    1: (226, 168, 44), 2: (158, 166, 180), 3: (192, 116, 64),  # medals
 }
 
 
+def board_style():
+    """Changes when the look or the font changes, so the posted board gets redrawn once."""
+    return f"{BOARD_STYLE}-{'private' if _private_font() else 'default'}"
+
+
 def draw_board(points, now):
-    """Leaderboard PNG, "spotlight" layout: a wide THIS WEEK column (top 3 as tinted cards
-    with a medal ring + badge on the avatar, places 4+ as slimmer rows) and a narrow
-    ALL-TIME sidebar list. Laid out in 'units' on a 600-unit-wide canvas and drawn at 2x
-    (1200 px) so it stays sharp on phones."""
+    """Leaderboard PNG: a clockwork storybook frame around a wide THIS WEEK column (top 3 as
+    cards with a gear around the avatar, places 4+ as slimmer rows) and a narrow ALL-TIME list.
+    Everything is drawn here, so the frame grows with the number of players. Laid out in
+    'units' on a 600-unit-wide canvas; shapes are drawn at 4x and shrunk to 2x (1200 px) for
+    smooth edges, then avatars and text go on top."""
+    import math
     from PIL import Image, ImageDraw
-    S, W, PAD, GAP = 2, 600, 14, 10
-    TOP_H, ROW_H, ROW_GAP, TAB_H, FOOT_H, SIDE_ROW = 60, 44, 5, 38, 38, 38
+    S, SS, W = 2, 4, 600
+    TOP_H, ROW_H, ROW_GAP, TAB_H, SIDE_ROW = 62, 44, 5, 38, 38
     c = BOARD
-    cw = 340                                   # this week (spotlight)
-    sw = W - 2 * PAD - GAP - cw                # all time (sidebar)
+    X0, X1, GAP = 54, 564, 12                  # content left / right edge
+    cw = 298                                   # this week (spotlight)
+    sw = X1 - X0 - GAP - cw                    # all time (sidebar)
+    RX0, RX1, RY0, BAND = 28, 590, 24, 30      # red cover
     week_rows, all_rows = ranking(points, week_key(now)), ranking(points)
 
     def col_height(rows):
         return sum((TOP_H if r[0] <= 3 else ROW_H) + ROW_GAP for r in rows) - ROW_GAP if rows else TOP_H
 
-    body_y = PAD + TAB_H + 10
+    paper_y = RY0 + BAND + 6                   # cream paper starts under the band and gold strip
+    tab_y = paper_y + 66
+    body_y = tab_y + TAB_H + 9
+    # all-time rows stretch a little to match a taller weekly column
+    SIDE_ROW = max(SIDE_ROW, min(48, col_height(week_rows) / max(len(all_rows), 1)))
     side_h = max(len(all_rows), 1) * SIDE_ROW
-    H = body_y + max(col_height(week_rows), side_h) + 14 + FOOT_H
-    img = Image.new("RGB", (W * S, round(H * S)), c["bg"])
+    foot_y = body_y + max(col_height(week_rows), side_h, 110) + 26
+    paper_end = foot_y + 30
+    RY1 = paper_end + 6 + BAND
+    H = RY1 + 34
+
+    img = Image.new("RGB", (W * SS, round(H * SS)), c["bg"])
     d = ImageDraw.Draw(img)
+    later = []  # avatars and text, drawn after shrinking
 
     def mix(a, b, t):
         return tuple(round(x + (y - x) * t) for x, y in zip(a, b))
 
-    def box(x0, y0, x1, y1, r, **kw):
-        if "width" in kw:
-            kw["width"] = round(kw["width"] * S)
-        d.rounded_rectangle([round(v * S) for v in (x0, y0, x1, y1)], r * S, **kw)
+    def px(*v):
+        return [round(a * SS) for a in v]
+
+    def rect(x0, y0, x1, y1, fill):
+        d.rectangle(px(x0, y0, x1, y1), fill=fill)
+
+    def box(x0, y0, x1, y1, r, fill=None, outline=None, width=1):
+        d.rounded_rectangle(px(x0, y0, x1, y1), r * SS, fill=fill, outline=outline, width=round(width * SS))
+
+    def disc(cx, cy, r, fill):
+        d.ellipse(px(cx - r, cy - r, cx + r, cy + r), fill=fill)
+
+    def gear(cx, cy, r, teeth, fill, hole=0.0, spokes=0, turn=0.0):
+        """Gear with outer radius r; hole = inner opening (share of r), see-through."""
+        n = math.ceil(r * SS) + 2
+        m = Image.new("L", (2 * n, 2 * n), 0)
+        g, R, pts = ImageDraw.Draw(m), r * SS, []
+        step = 2 * math.pi / teeth
+        for i in range(teeth):
+            for part, rad in ((-0.30, 0.82), (-0.19, 1.0), (0.19, 1.0), (0.30, 0.82)):
+                a = turn + (i + part) * step
+                pts.append((n + rad * R * math.cos(a), n + rad * R * math.sin(a)))
+        g.polygon(pts, fill=255)
+        if hole:
+            h = hole * R
+            g.ellipse((n - h, n - h, n + h, n + h), fill=0)
+            for i in range(spokes):
+                a = turn + i * 2 * math.pi / spokes
+                g.line((n, n, n + h * 1.05 * math.cos(a), n + h * 1.05 * math.sin(a)), fill=255,
+                       width=round(R * 0.13))
+            if spokes:
+                g.ellipse((n - R * .24, n - R * .24, n + R * .24, n + R * .24), fill=255)
+                g.ellipse((n - R * .10, n - R * .10, n + R * .10, n + R * .10), fill=0)
+        img.paste(Image.new("RGB", m.size, fill), (round(cx * SS) - n, round(cy * SS) - n), m)
+
+    def sparkle(cx, cy, r, fill):
+        pts = []
+        for i in range(8):
+            a, rad = i * math.pi / 4, r if i % 2 == 0 else r * 0.16
+            pts.append(((cx + rad * math.cos(a)) * SS, (cy + rad * math.sin(a)) * SS))
+        d.polygon(pts, fill=fill)
 
     def text(x, y, s, size, fill, anchor="lm"):
-        d.text((x * S, y * S), s, font=_font(round(size * S)), fill=fill, anchor=anchor)
+        later.append(lambda: out_d.text((x * S, y * S), s, font=_font(round(size * S)), fill=fill, anchor=anchor))
 
     def length(s, size):
         return _font(round(size * S)).getlength(s) / S
@@ -502,75 +592,148 @@ def draw_board(points, now):
         f = _font(round(size * S))
         text(x, y, _fit(_drawable(s, f) or "?", f, max_w * S), size, fill)
 
-    def avatar(cx, cy, size, url, label, ring=None):
-        if ring:
-            d.ellipse([round(v * S) for v in (cx - size / 2 - 2.5, cy - size / 2 - 2.5,
-                                              cx + size / 2 + 2.5, cy + size / 2 + 2.5)], fill=ring)
-        a = _avatar(url, round(size * S), label)
-        img.paste(a, (round((cx - size / 2) * S), round((cy - size / 2) * S)), a)
+    def avatar(cx, cy, size, url, label):
+        def paste():
+            a = _avatar(url, round(size * S), label)
+            out.paste(a, (round((cx - size / 2) * S), round((cy - size / 2) * S)), a)
+        later.append(paste)
 
-    def score(right, y, pts, size, unit_size, fill):
+    # ---- frame, back to front
+    gear(34, 34, 33, 14, c["brass"], hole=0.56, spokes=5, turn=0.1)
+    gear(132, 20, 19, 10, c["gold"], hole=0.5, spokes=4, turn=0.3)
+    gear(24, H * 0.76, 22, 11, c["brass"], hole=0.5, spokes=4)
+    # blue page, slightly tilted, showing at the left and bottom
+    page = [(13, 92), (300, 84), (570, RY1 + 6), (27, RY1 + 21)]
+    d.polygon([(x * SS, y * SS) for x, y in page], fill=c["brass_dark"])
+    d.polygon([(x * SS, y * SS) for x, y in [(17, 96), (300, 88), (560, RY1 + 3), (31, RY1 + 17)]], fill=c["blue"])
+    y = 104.0
+    while y < RY1 + 6:
+        disc(22.5 + (y - 96) / (RY1 - 79) * 14, y, 1.5, c["dots"])
+        y += 9
+    x = 42.0
+    while x < 520:
+        disc(x, RY1 + 10.5 - (x - 31) / 529 * 14 + 1, 1.5, c["dots"])
+        x += 9
+    gear(560, RY1 + 1, 30, 13, c["brass"], hole=0.56, spokes=5, turn=0.2)
+    gear(36, RY1 + 17, 13, 12, c["gold"], hole=0.55, spokes=5)
+    for sx, sy, sr in ((182, 11, 7), (15, 148, 14), (500, RY1 + 20, 10), (590, 13, 6), (90, RY1 + 25, 6)):
+        sparkle(sx, sy, sr, mix(c["gold"], c["edge"], 0.45))
+
+    # red cover with a diamond lattice on the two bands
+    rect(RX0, RY0, RX1, RY1, c["red_dark"])
+    rect(RX0 + 1.5, RY0 + 1.5, RX1 - 1.5, RY1 - 1.5, c["red"])
+    lattice, motif = mix(c["red"], c["red_dark"], 0.45), mix(c["red"], c["red_dark"], 0.85)
+    for by in (RY0 + 2, RY1 - BAND - 1):
+        top, bot, n = by, by + BAND - 1, 14
+        step = (RX1 - RX0 - 3) / n
+        for i in range(n):
+            a, b = RX0 + 1.5 + i * step, RX0 + 1.5 + (i + 1) * step
+            d.line(px(a, top, b, bot), fill=lattice, width=round(0.7 * SS))
+            d.line(px(a, bot, b, top), fill=lattice, width=round(0.7 * SS))
+            mid = ((a + b) / 2, (top + bot) / 2)
+            if i % 2:
+                gear(*mid, 7, 8, motif, hole=0.4)
+            else:
+                sparkle(*mid, 6, motif)
+    rect(RX0 + 7, paper_y - 6, RX1 - 7, paper_end + 6, c["gold"])
+    rect(RX0 + 7, paper_y, RX1 - 7, paper_end, c["edge"])
+
+    # paper with a tan line border, scooped corners and a small gear in each
+    bx0, bx1, by0, by1 = RX0 + 15, RX1 - 15, paper_y + 8, paper_end - 8
+    rect(bx0, by0, bx1, by1, c["tan"])
+    rect(bx0 + 1.6, by0 + 1.6, bx1 - 1.6, by1 - 1.6, c["paper"])
+    for cx, cy, a0 in ((bx0, by0, 0), (bx1, by0, 90), (bx1, by1, 180), (bx0, by1, 270)):
+        for r in (31, 26):
+            d.arc(px(cx - r, cy - r, cx + r, cy + r), a0, a0 + 90, fill=c["tan"],
+                  width=round((1.6 if r == 31 else 0.8) * SS))
+        k = (1 if cx == bx0 else -1, 1 if cy == by0 else -1)
+        gear(cx + k[0] * 12, cy + k[1] * 12, 9, 9, c["tan"], hole=0.55, spokes=3, turn=0.4)
+
+    # title between two short rules
+    title, ty = "กระดานผู้ช่วยหาโค้ด", paper_y + 36
+    mid = (bx0 + bx1) / 2
+    half = length(title, 31) / 2
+    text(mid, ty, title, 31, c["ink"], "mm")
+    for k in (-1, 1):
+        a, b = mid + k * (half + 14), mid + k * (half + 74)
+        d.line(px(min(a + k * 5, b), ty, max(a + k * 5, b), ty), fill=c["brass"], width=round(1.4 * SS))
+        gear(a, ty, 6, 8, c["brass"], hole=0.4)
+        sparkle(b, ty, 5, c["brass"])
+
+    # ---- content
+    def tab(x, w, title, size, color):
+        box(x, tab_y, x + w, tab_y + TAB_H, 7, fill=color)
+        box(x + 3, tab_y + 3, x + w - 3, tab_y + TAB_H - 3, 5, outline=mix(color, c["on_color"], 0.45), width=0.8)
+        text(x + w / 2, tab_y + TAB_H / 2 + 1.5, title, size, c["on_color"], "mm")
+
+    def score(right, y, pts, size, unit_size):
         """'12 แต้ม' right-aligned: big number, smaller unit. Returns its width."""
         uw = length("แต้ม", unit_size)
-        text(right, y + 1, "แต้ม", unit_size, c["unit"], "rm")
-        text(right - uw - 5, y, str(pts), size, fill, "rm")
+        text(right, y + 1, "แต้ม", unit_size, c["muted"], "rm")
+        text(right - uw - 5, y, str(pts), size, c["points"], "rm")
         return length(str(pts), size) + 5 + uw
 
     def column(x, title, rows):
-        box(x, PAD, x + cw, PAD + TAB_H, 12, fill=mix(c["bg"], c["gold"], 0.28))
-        text(x + 14, PAD + TAB_H / 2, title, 23, c["tab_text"])
+        tab(x, cw, title, 23, c["red"])
         y = body_y
         if not rows:
-            box(x, y, x + cw, y + TOP_H, 12, outline=c["empty"], width=1.5)
+            box(x, y, x + cw, y + TOP_H, 8, outline=c["tan"], width=1.5)
             text(x + cw / 2, y + TOP_H / 2, "ยังไม่มีใครได้แต้ม", 21, c["muted"], "mm")
         for place, who, pts, av in rows:
             if place <= 3:
                 medal, cy = c[place], y + TOP_H / 2
-                box(x, y, x + cw, y + TOP_H, 12, fill=mix(c["card"], medal, 0.16))
-                box(x, y, x + 5, y + TOP_H, 2.5, fill=medal)
-                avatar(x + 38, cy, 42, av, who, ring=medal)
-                d.ellipse([round(v * S) for v in (x + 9, cy + 4, x + 33, cy + 28)], fill=medal,
-                          outline=c["bg"], width=2 * S)
-                text(x + 21, cy + 16, str(place), 16, c["badge_text"], "mm")
-                w = score(x + cw - 12, cy, pts, 30, 17, c["gold"])
-                name(x + 70, cy, who, 27, c["name"], cw - 70 - 12 - w - 8)
+                box(x, y, x + cw, y + TOP_H, 8, fill=mix(c["paper"], medal, 0.26),
+                    outline=mix(c["paper"], medal, 0.75), width=1.3)
+                gear(x + 36, cy, 28.5, 16, medal)
+                disc(x + 36, cy, 21.5, c["edge"])
+                avatar(x + 36, cy, 40, av, who)
+                disc(x + 17, cy + 17, 11.5, c["edge"])
+                disc(x + 17, cy + 17, 10, mix(medal, c["ink"], 0.35))
+                text(x + 17, cy + 17, str(place), 15, c["on_color"], "mm")
+                w = score(x + cw - 12, cy, pts, 30, 16)
+                name(x + 71, cy, who, 26, c["ink"], cw - 71 - 12 - w - 8)
                 y += TOP_H + ROW_GAP
             else:
                 cy = y + ROW_H / 2
-                box(x, y, x + cw, y + ROW_H, 10, fill=c["row"])
-                text(x + 18, cy, str(place), 21, c["muted"], "mm")
-                avatar(x + 50, cy, 30, av, who)
-                w = score(x + cw - 12, cy, pts, 25, 16, c["gold2"])
-                name(x + 72, cy, who, 24, c["name2"], cw - 72 - 12 - w - 8)
+                box(x, y, x + cw, y + ROW_H, 7, fill=c["row"])
+                text(x + 17, cy, str(place), 19, c["muted"], "mm")
+                avatar(x + 49, cy, 29, av, who)
+                w = score(x + cw - 12, cy, pts, 25, 15)
+                name(x + 71, cy, who, 23, c["ink"], cw - 71 - 12 - w - 8)
                 y += ROW_H + ROW_GAP
 
     def sidebar(x, title, rows):
-        box(x, PAD, x + sw, PAD + TAB_H, 12, fill=c["tab"])
-        text(x + 12, PAD + TAB_H / 2, title, 21, c["tab_text"])
-        box(x, body_y, x + sw, body_y + side_h, 12, fill=c["row"])
+        tab(x, sw, title, 21, c["blue"])
+        box(x, body_y, x + sw, body_y + side_h, 8, fill=c["row"])
         if not rows:
             text(x + sw / 2, body_y + SIDE_ROW / 2, "ยังไม่มีใครได้แต้ม", 17, c["muted"], "mm")
         for i, (place, who, pts, av) in enumerate(rows):
             cy = body_y + i * SIDE_ROW + SIDE_ROW / 2
+            if i:
+                d.line(px(x + 9, cy - SIDE_ROW / 2, x + sw - 9, cy - SIDE_ROW / 2), fill=c["tan"],
+                       width=round(0.8 * SS))
             if place <= 3:
-                d.ellipse([round(v * S) for v in (x + 8, cy - 10, x + 28, cy + 10)], fill=c[place])
-                text(x + 18, cy, str(place), 13, c["badge_text"], "mm")
+                gear(x + 19, cy, 13, 11, c[place])
+                disc(x + 19, cy, 9, mix(c[place], c["ink"], 0.35))
+                text(x + 19, cy, str(place), 13, c["on_color"], "mm")
             else:
-                text(x + 18, cy, str(place), 17, c["muted"], "mm")
-            w = length(str(pts), 20)
-            text(x + sw - 10, cy, str(pts), 20, c["gold"], "rm")
-            name(x + 36, cy, who, 19, c["name2"], sw - 36 - 10 - w - 8)
+                text(x + 19, cy, str(place), 17, c["muted"], "mm")
+            w = length(str(pts), 21)
+            text(x + sw - 11, cy, str(pts), 21, c["points"], "rm")
+            name(x + 37, cy, who, 19, c["ink"], sw - 37 - 11 - w - 7)
 
-    column(PAD, week_label(now), week_rows)
-    sidebar(PAD + cw + GAP, "ตลอดกาล", all_rows)
-    box(1, 1, W - 1, H - 1, 16, outline=c["border"], width=2)
-    fy = H - FOOT_H
-    d.line([(PAD * S, round(fy * S)), ((W - PAD) * S, round(fy * S))], fill=c["line"], width=S)
-    text(PAD + 2, fy + FOOT_H / 2, "ส่งโค้ดที่ใช้ได้เป็นคนแรกในเควส รับ +1 แต้ม", 17, c["muted"])
-    text(W - PAD - 2, fy + FOOT_H / 2, f"อัปเดต {now:%d/%m %H:%M}", 17, c["muted"], "rm")
-    out = io.BytesIO()
-    img.save(out, "PNG")
-    return out.getvalue()
+    column(X0, week_label(now), week_rows)
+    sidebar(X0 + cw + GAP, "ตลอดกาล", all_rows)
+    note, stamp = "ส่งโค้ดที่ใช้ได้เป็นคนแรก รับ +1 แต้ม", f"อัปเดต {now:%d/%m %H:%M}"
+    text(mid, foot_y, f"{note}  |  {stamp}", 16, c["muted"], "mm")
+
+    out = img.resize((W * S, round(H * S)), Image.Resampling.LANCZOS)
+    out_d = ImageDraw.Draw(out)
+    for draw in later:
+        draw()
+    buf = io.BytesIO()
+    out.save(buf, "PNG")
+    return buf.getvalue()
 
 
 def update_board(data, points, now):

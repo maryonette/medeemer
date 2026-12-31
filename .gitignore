@@ -6,3 +6,4 @@ fetch_logs/
 .env
 __pycache__/
 *.pyc
+fonts/private/

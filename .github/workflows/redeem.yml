@@ -191,6 +191,7 @@ jobs:
           FRIENDS_WEBHOOK: ${{ secrets.FRIENDS_WEBHOOK }}
           PAUSE_REDEEM: ${{ vars.PAUSE_REDEEM || secrets.PAUSE_REDEEM }}
           QUEST_FONT: fonts/Loma-Bold.otf
+          BOARD_FONT: ${{ secrets.BOARD_FONT }}  # leaderboard font; without it Loma is used
         run: python quests.py finalize
 
       - name: Save quest data
