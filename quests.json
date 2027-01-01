@@ -6,11 +6,11 @@
    "start": "2027-01-01T19:55:00+07:00",
    "end": "2027-01-01T22:55:00+07:00",
    "number": 1,
-   "state": "live",
+   "state": "ended",
    "takers": [],
    "subs": [],
    "message_id": "1588541380878139547",
-   "shown": "f6fc56d6d6250825afb53a2224488c50"
+   "shown": "795122b9af6a6cb98e2cbd58892bb475"
   }
  },
  "next_number": 2,
